@@ -694,6 +694,36 @@ pub struct Settings {
     /// The language model that drafts replies and summarises conversations; off when it has no provider.
     #[serde(default)]
     pub assistant: Assistant,
+    /// Reminders of events and tasks that went off and are not dismissed yet.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reminders: Vec<Reminder>,
+    /// Up to when (Unix seconds) reminders were looked for: the next look starts there, so one that
+    /// went off while the app was closed still shows. 0 before the first look.
+    #[serde(default)]
+    pub reminders_checked: i64,
+    /// The reminder a new event starts with, in seconds from its start (before when negative): one at a
+    /// time, and one all day (from its midnight). None for no reminder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reminder_timed: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reminder_all_day: Option<i64>,
+}
+
+/// A reminder that went off, as kept until it is dismissed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reminder {
+    /// The `UID` of its event or task.
+    pub uid: String,
+    pub task: bool,
+    pub title: String,
+    /// The occurrence it is for (an event's start, a task's due time), Unix seconds.
+    pub start: i64,
+    pub all_day: bool,
+    /// When it went off.
+    pub at: i64,
+    /// Put off until then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snoozed: Option<i64>,
 }
 
 /// A tab kept from one run to the next.
@@ -826,7 +856,7 @@ fn undo_secs() -> u32 {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { display: DisplayMode::default(), sender_display: Default::default(), rich_outgoing: true, undo_send_secs: undo_secs(), remote_senders: Default::default(), hold_suspicious: true, marked: Default::default(), threads: true, reading_pane: true, reader_below: false, list_layout: ListLayout::default(), columns: Columns::default(), sorts: Default::default(), folded: Default::default(), density: Density::default(), diagnostics: false, link_params: String::new(), address_books: Vec::new(), calendars: Vec::new(), spelling: true, spelling_language: String::new(), spelling_words: Default::default(), spelling_before_send: false, data_folder: String::new(), moving_to: String::new(), filters: Vec::new(), filtered_upto: Default::default(), labels: Vec::new(), saved_searches: Vec::new(), open_tabs: Vec::new(), shown_tab: None, assistant: Assistant::default() }
+        Self { display: DisplayMode::default(), sender_display: Default::default(), rich_outgoing: true, undo_send_secs: undo_secs(), remote_senders: Default::default(), hold_suspicious: true, marked: Default::default(), threads: true, reading_pane: true, reader_below: false, list_layout: ListLayout::default(), columns: Columns::default(), sorts: Default::default(), folded: Default::default(), density: Density::default(), diagnostics: false, link_params: String::new(), address_books: Vec::new(), calendars: Vec::new(), spelling: true, spelling_language: String::new(), spelling_words: Default::default(), spelling_before_send: false, data_folder: String::new(), moving_to: String::new(), filters: Vec::new(), filtered_upto: Default::default(), labels: Vec::new(), saved_searches: Vec::new(), open_tabs: Vec::new(), shown_tab: None, assistant: Assistant::default(), reminders: Vec::new(), reminders_checked: 0, reminder_timed: None, reminder_all_day: None }
     }
 }
 

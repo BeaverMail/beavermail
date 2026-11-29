@@ -57,19 +57,43 @@ impl Item {
         if end <= start { start.format("%H:%M").to_string() } else { format!("{} – {}", start.format("%H:%M"), end.format("%H:%M")) }
     }
 
+    /// Its time on `day`: its hours, or "Day 2 of 3" for one over several days, as agendas say it.
+    fn time_on(&self, day: NaiveDate) -> String {
+        let (first, last) = self.days();
+        if first == last {
+            return self.hours();
+        }
+        format!("Day {} of {}", (day - first).num_days() + 1, (last - first).num_days() + 1)
+    }
+
     fn title(&self) -> &str {
         let summary = self.occurrence.event.summary.trim();
         if summary.is_empty() { "(no title)" } else { summary }
     }
 }
 
+/// How strongly today's day is tinted with the accent, in the week and the month.
+const TODAY_TINT: f32 = 0.10;
+
 /// What the user asked of a view.
 pub enum ViewAction {
-    Open(usize),
+    /// Clicked: its details, beside where it is drawn.
+    Open(usize, Rect),
+    /// Double-clicked: open to change it.
+    Edit(usize, Rect),
     /// A day picked in the month: its week is shown.
     Day(NaiveDate),
     /// An empty time clicked in the week: a new event then, minutes past midnight.
     New(NaiveDate, u32),
+}
+
+/// A click on an event opens its details, a double click its dialog to change it.
+fn opened(response: egui::Response, at: usize) -> Option<ViewAction> {
+    if response.double_clicked() {
+        Some(ViewAction::Edit(at, response.rect))
+    } else {
+        response.clicked().then_some(ViewAction::Open(at, response.rect))
+    }
 }
 
 /// What the user asked of an event's details.
@@ -142,9 +166,7 @@ pub fn week(ui: &mut egui::Ui, t: &Tokens, from: NaiveDate, items: &[Item], toda
     for (d, day) in days.iter().enumerate() {
         for (row, (at, item)) in all_day.iter().filter(|(_, i)| i.on(*day)).take(3).enumerate() {
             let r = Rect::from_min_size(pos2(band.left() + GUTTER + column * d as f32 + 2.0, band.top() + 4.0 + 24.0 * row as f32), vec2(column - 4.0, 21.0));
-            if chip(ui, t, r, item, ("allday", *at, *day)).clicked() {
-                action = Some(ViewAction::Open(*at));
-            }
+            action = opened(chip(ui, t, r, item, ("allday", *at, *day)), *at).or(action.take());
         }
     }
     ui.painter().hline(band.x_range(), band.bottom(), Stroke::new(1.0, t.border));
@@ -158,6 +180,10 @@ pub fn week(ui: &mut egui::Ui, t: &Tokens, from: NaiveDate, items: &[Item], toda
             ui.scroll_to_rect(Rect::from_min_size(pos2(grid.left(), grid.top() + 8.0 * HOUR - 8.0), vec2(1.0, 1.0)), Some(egui::Align::TOP));
         }
         let painter = ui.painter();
+        // Today's column tinted under the lines, so it stands out at a glance.
+        if let Some(d) = days.iter().position(|d| *d == today) {
+            painter.rect_filled(Rect::from_min_size(pos2(grid.left() + GUTTER + column * d as f32, grid.top()), vec2(column, grid.height())), CornerRadius::ZERO, t.accent.gamma_multiply(TODAY_TINT));
+        }
         for hour in 0..24 {
             let y = grid.top() + hour as f32 * HOUR;
             painter.hline(grid.left() + GUTTER..=grid.right(), y, Stroke::new(1.0, t.border));
@@ -188,9 +214,7 @@ pub fn week(ui: &mut egui::Ui, t: &Tokens, from: NaiveDate, items: &[Item], toda
                     pos2(grid.left() + GUTTER + column * d as f32 + 2.0 + width * lane as f32, grid.top() + top * HOUR / 60.0 + 1.0),
                     pos2(grid.left() + GUTTER + column * d as f32 + 2.0 + width * (lane + 1) as f32 - 2.0, grid.top() + bottom * HOUR / 60.0 - 1.0),
                 );
-                if block(ui, t, r, item, ("timed", at, *day)).clicked() {
-                    action = Some(ViewAction::Open(at));
-                }
+                action = opened(block(ui, t, r, item, ("timed", at, *day)), at).or(action.take());
             }
         }
         if empty.clicked()
@@ -285,7 +309,13 @@ pub fn month(ui: &mut egui::Ui, t: &Tokens, from: NaiveDate, month: u32, items: 
         for cell in 0..42 {
             let day = from + Duration::days(cell);
             let r = Rect::from_min_size(pos2(grid.left() + column * (cell % 7) as f32, grid.top() + row_h * (cell / 7) as f32), vec2(column, row_h));
+            if day == today {
+                ui.painter().rect_filled(r, CornerRadius::ZERO, t.accent.gamma_multiply(TODAY_TINT));
+            }
             ui.painter().rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.0, t.border), egui::StrokeKind::Inside);
+            if day == today {
+                ui.painter().rect_stroke(r.shrink(1.0), CornerRadius::ZERO, Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
+            }
             let number = Rect::from_min_size(r.min + vec2(4.0, 4.0), vec2(26.0, 22.0));
             let picked = ui.interact(number, ui.id().with(("month_day", day)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text("Show this week");
             if day == today {
@@ -307,9 +337,7 @@ pub fn month(ui: &mut egui::Ui, t: &Tokens, from: NaiveDate, month: u32, items: 
             let shown = if on_day.len() > fits { fits - 1 } else { on_day.len() };
             for (row, (at, item)) in on_day.iter().take(shown).enumerate() {
                 let line = Rect::from_min_size(pos2(r.left() + 3.0, r.top() + 30.0 + 22.0 * row as f32), vec2(r.width() - 6.0, 20.0));
-                if chip(ui, t, line, item, ("month", *at, day)).clicked() {
-                    action = Some(ViewAction::Open(*at));
-                }
+                action = opened(chip(ui, t, line, item, ("month", *at, day)), *at).or(action.take());
             }
             if on_day.len() > shown {
                 let more = Rect::from_min_size(pos2(r.left() + 6.0, r.top() + 30.0 + 22.0 * shown as f32), vec2(r.width() - 12.0, 20.0));
@@ -326,50 +354,73 @@ pub fn month(ui: &mut egui::Ui, t: &Tokens, from: NaiveDate, month: u32, items: 
 
 /// The coming days with events, as a list: each day, then its events with their times and places.
 pub fn agenda(ui: &mut egui::Ui, t: &Tokens, from: NaiveDate, days: i64, items: &[Item], today: NaiveDate) -> Option<ViewAction> {
+    const ROW: f32 = 48.0;
+    const DATE: f32 = 72.0;
     let mut action = None;
     egui::ScrollArea::vertical().id_salt("agenda").auto_shrink([false, false]).show(ui, |ui| {
-        ui.set_max_width(ui.available_width().min(760.0));
-        let mut any = false;
-        for d in 0..days {
-            let day = from + Duration::days(d);
-            let on_day: Vec<(usize, &Item)> = items.iter().enumerate().filter(|(_, i)| i.on(day)).collect();
-            if on_day.is_empty() {
-                continue;
-            }
-            any = true;
-            let name = match (day - today).num_days() {
-                0 => format!("Today  ·  {}", day.format("%a %-d %b")),
-                1 => format!("Tomorrow  ·  {}", day.format("%a %-d %b")),
-                _ => day.format("%A %-d %B").to_string(),
-            };
-            ui.add_space(14.0);
-            ui.label(RichText::new(name).family(theme::bold()).color(if day == today { t.accent } else { t.text }));
-            ui.add_space(4.0);
-            for (at, item) in on_day {
-                let (r, response) = ui.allocate_exact_size(vec2(ui.available_width(), 48.0), Sense::click());
-                let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
-                if response.hovered() {
-                    ui.painter().rect_filled(r, CornerRadius::same(theme::CONTROL_RADIUS), t.hover);
+        // A column of reading width from the left, next to the calendars, as other agendas have it.
+        let width = ui.available_width().min(760.0);
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(width);
+                let mut shown: Option<NaiveDate> = None;
+                for d in 0..days {
+                    let day = from + Duration::days(d);
+                    let on_day: Vec<(usize, &Item)> = items.iter().enumerate().filter(|(_, i)| i.on(day)).collect();
+                    if on_day.is_empty() {
+                        continue;
+                    }
+                    // The month named where it changes (the first is in the title), else a line between days.
+                    if shown.is_some_and(|s| s.month() != day.month()) {
+                        ui.add_space(20.0);
+                        ui.label(RichText::new(day.format("%B %Y").to_string()).size(theme::SUBTITLE).family(theme::bold()).color(t.text));
+                    } else if shown.is_some() {
+                        ui.add_space(6.0);
+                        let (line, _) = ui.allocate_exact_size(vec2(width, 1.0), Sense::hover());
+                        ui.painter().hline(line.x_range(), line.center().y, Stroke::new(1.0, t.border));
+                    }
+                    shown = Some(day);
+                    ui.add_space(6.0);
+                    // The date on the left, as tall as the day's events: today in the accent's circle.
+                    let (block, _) = ui.allocate_exact_size(vec2(width, ROW * on_day.len() as f32), Sense::hover());
+                    let is_today = day == today;
+                    let weekday = match (day - today).num_days() {
+                        0 => "TODAY".to_owned(),
+                        1 => "TOMORROW".to_owned(),
+                        _ => day.format("%a").to_string().to_uppercase(),
+                    };
+                    let mid = pos2(block.left() + DATE / 2.0, block.top() + 12.0);
+                    ui.painter().text(mid, Align2::CENTER_CENTER, weekday, FontId::proportional(11.0), if is_today { t.accent } else { t.text_dim });
+                    let number = pos2(mid.x, block.top() + 38.0);
+                    if is_today {
+                        ui.painter().circle_filled(number, 16.0, t.accent);
+                    }
+                    ui.painter().text(number, Align2::CENTER_CENTER, day.day().to_string(), FontId::new(20.0, theme::bold()), if is_today { t.on_accent } else { t.text });
+                    for (row, (at, item)) in on_day.into_iter().enumerate() {
+                        let r = Rect::from_min_size(pos2(block.left() + DATE, block.top() + ROW * row as f32), vec2(width - DATE, ROW));
+                        let response = ui.interact(r, ui.id().with(("agenda", at, day)), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand);
+                        if response.hovered() {
+                            ui.painter().rect_filled(r, CornerRadius::same(theme::CONTROL_RADIUS), t.hover);
+                        }
+                        ui.painter().text(pos2(r.left() + 10.0, r.center().y), Align2::LEFT_CENTER, item.time_on(day), FontId::proportional(13.0), t.text_dim);
+                        ui.painter().rect_filled(Rect::from_center_size(pos2(r.left() + 132.0, r.center().y), vec2(4.0, 32.0)), CornerRadius::same(2), item.color);
+                        let room = r.width() - 152.0;
+                        let title = views::truncated(ui, item.title(), FontId::new(14.5, theme::bold()), t.text, room);
+                        let place = &item.occurrence.event.location;
+                        let top = if place.is_empty() { r.center().y - title.size().y / 2.0 } else { r.top() + 6.0 };
+                        ui.painter().galley(pos2(r.left() + 144.0, top), title, t.text);
+                        if !place.is_empty() {
+                            let place = views::truncated(ui, place, FontId::proportional(13.0), t.text_dim, room);
+                            ui.painter().galley(pos2(r.left() + 144.0, r.top() + 26.0), place, t.text_dim);
+                        }
+                        action = opened(response, at).or(action.take());
+                    }
                 }
-                ui.painter().text(pos2(r.left() + 10.0, r.center().y), Align2::LEFT_CENTER, item.hours(), FontId::proportional(13.0), t.text_dim);
-                ui.painter().rect_filled(Rect::from_center_size(pos2(r.left() + 132.0, r.center().y), vec2(4.0, 32.0)), CornerRadius::same(2), item.color);
-                let room = r.width() - 152.0;
-                let title = views::truncated(ui, item.title(), FontId::new(14.5, theme::bold()), t.text, room);
-                let place = &item.occurrence.event.location;
-                let top = if place.is_empty() { r.center().y - title.size().y / 2.0 } else { r.top() + 6.0 };
-                ui.painter().galley(pos2(r.left() + 144.0, top), title, t.text);
-                if !place.is_empty() {
-                    let place = views::truncated(ui, place, FontId::proportional(13.0), t.text_dim, room);
-                    ui.painter().galley(pos2(r.left() + 144.0, r.top() + 26.0), place, t.text_dim);
+                if shown.is_none() {
+                    views::empty_state(ui, t, "Nothing coming up", "No events in the next 30 days in the calendars shown.", None);
                 }
-                if response.clicked() {
-                    action = Some(ViewAction::Open(at));
-                }
-            }
-        }
-        if !any {
-            views::empty_state(ui, t, "Nothing coming up", "No events in the next 30 days in the calendars shown.", None);
-        }
+            });
+        });
     });
     action
 }
@@ -407,6 +458,10 @@ pub fn details(ui: &mut egui::Ui, t: &Tokens, item: &Item, calendar: &str, can: 
     }
     if !event.location.is_empty() {
         url = place(ui, t, &event.location);
+    }
+    let reminders: Vec<String> = event.alarms.iter().filter(|a| a.shown()).filter_map(|a| a.trigger.as_ref()).map(|tr| crate::reminders::label(tr, o.all_day, false)).collect();
+    if !reminders.is_empty() {
+        views::note(ui, Icon::Bell, t.text_dim, &reminders.join(", "), "");
     }
     if let Some(call) = call_link(event)
         && ui.button("Join call").on_hover_text(format!("Open the call on {}", crate::html::host(&call))).clicked()
@@ -670,6 +725,14 @@ mod tests {
     fn item(start: &str, end: &str, all_day: bool) -> Item {
         let at = |s: &str| DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc);
         Item { occurrence: Occurrence { uid: "u".into(), start: at(start), end: at(end), all_day, event: ical::Event { summary: "Review".into(), ..Default::default() } }, calendar: String::new(), color: Color32::WHITE }
+    }
+
+    #[test]
+    fn an_event_over_days_says_which_day_it_is_in_the_agenda() {
+        let day = |d| NaiveDate::from_ymd_opt(2026, 10, d).unwrap();
+        let three = item("2026-10-12T00:00:00Z", "2026-10-15T00:00:00Z", true);
+        assert_eq!([three.time_on(day(12)), three.time_on(day(14))], ["Day 1 of 3", "Day 3 of 3"]);
+        assert_eq!(item("2026-10-12T00:00:00Z", "2026-10-13T00:00:00Z", true).time_on(day(12)), "All day");
     }
 
     #[test]

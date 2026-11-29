@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! The dialog to add an event or change one of the user's own: title, when (all day or from a time to
-//! a time), where, which calendar and notes. Times are this computer's; they are written in UTC.
+//! a time), where, which calendar, its reminders and notes. Times are this computer's; they are written in UTC.
 
-use beavermail_carddav::ical::{Draft, When};
+use beavermail_carddav::ical::{Draft, Trigger, When};
 use chrono::{Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike, Utc};
 use eframe::egui::{self, Align, Layout, RichText, vec2};
 
@@ -25,16 +25,30 @@ pub struct EventForm {
     /// Here, on this computer's clock. An all-day event takes their dates, its end the last day.
     pub start: NaiveDateTime,
     pub end: NaiveDateTime,
+    /// Its reminders (those shown here; others it has stay as they are), and as they were read.
+    pub alarms: Vec<Trigger>,
+    alarms_read: Vec<Trigger>,
+    /// The reminders a new event starts with, at a time and all day (see Settings › Calendars).
+    defaults: (Option<i64>, Option<i64>),
     /// The months the two date pickers show.
     months: (NaiveDate, NaiveDate),
     focus_first: bool,
 }
 
 impl EventForm {
-    /// A new event on `day`, an hour from `minutes` past midnight, in `calendar`.
-    pub fn new(day: NaiveDate, minutes: u32, calendar: &str) -> Self {
+    /// A new event on `day`, an hour from `minutes` past midnight, in `calendar`, with the reminder
+    /// set for new events (`defaults`, at a time and all day).
+    pub fn new(day: NaiveDate, minutes: u32, calendar: &str, defaults: (Option<i64>, Option<i64>)) -> Self {
         let start = day.and_time(NaiveTime::from_num_seconds_from_midnight_opt(minutes.min(23 * 60) * 60, 0).unwrap_or_default());
-        Self::with(None, calendar, start, start + Duration::hours(1))
+        let mut form = Self::with(None, calendar, start, start + Duration::hours(1));
+        form.defaults = defaults;
+        form.alarms = form.default_alarms(false);
+        form
+    }
+
+    fn default_alarms(&self, all_day: bool) -> Vec<Trigger> {
+        let seconds = if all_day { self.defaults.1 } else { self.defaults.0 };
+        seconds.map(Trigger::Start).into_iter().collect()
     }
 
     /// The event of `item`, to change: its values as the views show them.
@@ -50,12 +64,14 @@ impl EventForm {
         let mut form = Self::with(Some(o.uid.clone()), &item.calendar, start, end);
         let event = &o.event;
         (form.title, form.location, form.notes, form.all_day) = (event.summary.clone(), event.location.clone(), event.description.clone(), o.all_day);
+        form.alarms = event.alarms.iter().filter(|a| a.shown()).filter_map(|a| a.trigger.clone()).collect();
+        form.alarms_read = form.alarms.clone();
         form
     }
 
     fn with(uid: Option<String>, calendar: &str, start: NaiveDateTime, end: NaiveDateTime) -> Self {
         let month = |t: NaiveDateTime| t.date() - Duration::days(i64::from(chrono::Datelike::day0(&t.date())));
-        Self { uid, calendar: calendar.to_owned(), title: String::new(), location: String::new(), notes: String::new(), all_day: false, start, end, months: (month(start), month(end)), focus_first: true }
+        Self { uid, calendar: calendar.to_owned(), title: String::new(), location: String::new(), notes: String::new(), all_day: false, start, end, alarms: Vec::new(), alarms_read: Vec::new(), defaults: (None, None), months: (month(start), month(end)), focus_first: true }
     }
 
     /// What is written for it, or why it cannot be.
@@ -73,7 +89,7 @@ impl EventForm {
             let utc = |t: NaiveDateTime| Local.from_local_datetime(&t).earliest().map(|t| When { value: t.with_timezone(&Utc).format("%Y%m%dT%H%M%SZ").to_string(), tzid: None, date_only: false });
             (utc(self.start).ok_or("That start does not exist here (a change of clock)")?, utc(self.end).ok_or("That end does not exist here (a change of clock)")?)
         };
-        Ok(Draft { summary: self.title.trim().to_owned(), location: self.location.trim().to_owned(), description: self.notes.trim().to_owned(), start, end })
+        Ok(Draft { summary: self.title.trim().to_owned(), location: self.location.trim().to_owned(), description: self.notes.trim().to_owned(), start, end, alarms: (self.alarms != self.alarms_read).then(|| self.alarms.clone()) })
     }
 }
 
@@ -105,7 +121,21 @@ pub fn dialog(ctx: &egui::Context, t: &Tokens, state: &mut Option<EventForm>, ta
             moment(ui, t, "end", &mut form.end, &mut form.months.1, form.all_day, today);
             ui.end_row();
             ui.label("");
+            let all_day = form.all_day;
             ui.checkbox(&mut form.all_day, "All day");
+            // A new event's reminder, untouched, follows: "15 minutes before" becomes "The day before at 9:00".
+            if form.all_day != all_day && form.uid.is_none() && form.alarms == form.default_alarms(all_day) {
+                form.alarms = form.default_alarms(form.all_day);
+            }
+            ui.end_row();
+            ui.label("Reminders");
+            let offered: Vec<Trigger> = if form.all_day { &crate::reminders::ALL_DAY[..] } else { &crate::reminders::TIMED[..] }.iter().map(|s| Trigger::Start(*s)).collect();
+            ui.scope(|ui| {
+                ui.set_max_width(crate::FIELD_WIDTH);
+                if let Some(alarms) = crate::reminders::chips(ui, t, "event_reminders", &form.alarms, &offered, form.all_day, false) {
+                    form.alarms = alarms;
+                }
+            });
             ui.end_row();
             ui.label("Location");
             ui.add(crate::field(&mut form.location).hint_text("A place or a link"));
@@ -197,7 +227,7 @@ mod tests {
 
     #[test]
     fn a_draft_has_its_times_in_utc_or_its_dates_and_refuses_an_end_before_the_start() {
-        let mut form = EventForm::new(at(12, 0, 0).date(), 9 * 60, "local:");
+        let mut form = EventForm::new(at(12, 0, 0).date(), 9 * 60, "local:", (None, None));
         assert_eq!((form.start, form.end), (at(12, 9, 0), at(12, 10, 0)), "an hour from the time asked");
         let draft = form.draft().unwrap();
         let utc = |t: NaiveDateTime| Local.from_local_datetime(&t).earliest().unwrap().with_timezone(&Utc);
@@ -213,11 +243,20 @@ mod tests {
     }
 
     #[test]
+    fn a_new_event_starts_with_the_reminder_set_for_new_events() {
+        let form = EventForm::new(at(12, 0, 0).date(), 9 * 60, "local:", (Some(-900), Some(-54_000)));
+        assert_eq!(form.draft().unwrap().alarms, Some(vec![Trigger::Start(-900)]));
+        assert_eq!(form.default_alarms(true), [Trigger::Start(-54_000)]);
+        let none = EventForm::new(at(12, 0, 0).date(), 9 * 60, "local:", (None, None));
+        assert_eq!(none.draft().unwrap().alarms, None, "nothing to write");
+    }
+
+    #[test]
     fn the_dialog_is_as_wide_as_a_form_and_saves_nothing_until_asked() {
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx);
         let input = || egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1600.0, 1000.0))), ..Default::default() };
-        let mut state = Some(EventForm::new(at(12, 0, 0).date(), 9 * 60, "local:"));
+        let mut state = Some(EventForm::new(at(12, 0, 0).date(), 9 * 60, "local:", (None, None)));
         let targets = [("local:".to_owned(), "On this computer".to_owned(), true), ("https://dav.example.org/work/".to_owned(), "Work".to_owned(), true)];
         // Two passes: the first one measures.
         for _ in 0..2 {

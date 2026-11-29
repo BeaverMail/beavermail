@@ -6,7 +6,7 @@
 use chrono::{DateTime, Duration, Local, TimeZone, Utc};
 
 use crate::calendar::occurrences;
-use crate::ical::{Event, Params, When, fold, param, property, split_params, when, zone};
+use crate::ical::{Alarm, Event, Params, Trigger, When, fold, moment, param, property, read_alarm, split_params, when, with_alarms, zone};
 use crate::vcard::{escape, split_unquoted, unescape, unfold};
 
 /// One task, as read from its calendar object: the task itself, not an occurrence changed on its own.
@@ -34,8 +34,7 @@ pub struct Task {
     pub exdates: Vec<When>,
     /// `URL`: for a task made from a message, `mid:` and its Message-ID.
     pub url: String,
-    /// Reminders were set elsewhere.
-    pub alarms: bool,
+    pub alarms: Vec<Alarm>,
 }
 
 impl Task {
@@ -50,6 +49,19 @@ impl Task {
     }
 
     /// The Message-ID of the message it was made from (without `<>`).
+    /// When its reminders go off, after `from` up to `to` included: from its start, or its due time
+    /// for one without a start, and from its due time for one set from the end. None once done.
+    pub fn reminders(&self, from: DateTime<Utc>, to: DateTime<Utc>) -> Vec<DateTime<Utc>> {
+        if self.done {
+            return Vec::new();
+        }
+        let due = self.due.as_ref().and_then(moment);
+        let start = self.start.as_ref().and_then(moment).or(due);
+        let mut out: Vec<DateTime<Utc>> = self.alarms.iter().flat_map(|a| a.times(start, due)).filter(|at| *at > from && *at <= to).collect();
+        out.sort();
+        out
+    }
+
     pub fn message_id(&self) -> Option<&str> {
         let url = self.url.trim();
         let id = url.get(..4).filter(|p| p.eq_ignore_ascii_case("mid:")).map(|_| &url[4..])?;
@@ -63,6 +75,7 @@ pub fn parse(text: &str) -> Option<Task> {
     // Each task read, with whether it is an occurrence changed on its own.
     let mut found: Vec<(bool, Task)> = Vec::new();
     let (mut open, mut current) = (Vec::<String>::new(), None::<(bool, Task)>);
+    let mut alarm: Option<Alarm> = None;
     for line in unfold(text) {
         let Some((name, params, value)) = property(&line) else { continue };
         match name.as_str() {
@@ -71,24 +84,29 @@ pub fn parse(text: &str) -> Option<Task> {
                 if component == "VTODO" && open.last().is_some_and(|c| c == "VCALENDAR") {
                     current = Some((false, Task::default()));
                 }
-                if component == "VALARM"
-                    && open.last().is_some_and(|c| c == "VTODO")
-                    && let Some((_, task)) = current.as_mut()
-                {
-                    task.alarms = true;
+                if component == "VALARM" && current.is_some() && open.last().is_some_and(|c| c == "VTODO") {
+                    alarm = Some(Alarm::default());
                 }
                 open.push(component);
                 continue;
             }
             "END" => {
-                if open.pop().as_deref() == Some("VTODO")
-                    && let Some(done) = current.take()
-                {
-                    found.push(done);
+                match open.pop().as_deref() {
+                    Some("VTODO") => found.extend(current.take()),
+                    Some("VALARM") => {
+                        if let (Some(a), Some((_, task))) = (alarm.take(), current.as_mut()) {
+                            task.alarms.push(a);
+                        }
+                    }
+                    _ => {}
                 }
                 continue;
             }
             _ => {}
+        }
+        if let Some(a) = alarm.as_mut().filter(|_| open.last().is_some_and(|c| c == "VALARM")) {
+            read_alarm(a, &name, &params, value);
+            continue;
         }
         let Some((overrides, t)) = current.as_mut().filter(|_| open.last().is_some_and(|c| c == "VTODO")) else { continue };
         read(t, overrides, &name, &params, value);
@@ -229,6 +247,11 @@ impl Edit {
         Self { names: vec!["X-APPLE-SORT-ORDER"], lines: vec![format!("X-APPLE-SORT-ORDER:{order}")] }
     }
 
+    /// Its reminders from now on (see [`with_alarms`]): due-relative ones for a task (`RELATED=END`).
+    pub fn alarms(triggers: &[Trigger]) -> Self {
+        Self { names: vec!["VALARM"], lines: triggers.iter().map(Trigger::line).collect() }
+    }
+
     /// The message it is made from, by its Message-ID.
     pub fn message(message_id: &str) -> Self {
         let id = message_id.trim().trim_matches(['<', '>']);
@@ -267,6 +290,10 @@ impl Edit {
                 _ => {}
             }
         }
+        if names.contains(&"VALARM") {
+            let alarms = parse(text).map(|t| t.alarms).unwrap_or_default();
+            lines.extend(alarms.iter().filter(|a| a.shown()).filter_map(|a| a.trigger.as_ref()).map(Trigger::line));
+        }
         Self { names: names.to_vec(), lines }
     }
 }
@@ -283,34 +310,18 @@ fn replaces(name: &str, line: &str) -> bool {
 
 /// The position, among its `VTODO`s, of the task itself (the first without a `RECURRENCE-ID`).
 fn master(text: &str) -> usize {
-    let (mut open, mut index, mut overrides, mut first_plain) = (Vec::<String>::new(), 0, false, None);
-    for line in unfold(text) {
-        let Some((name, _, value)) = property(&line) else { continue };
-        match name.as_str() {
-            "BEGIN" => {
-                open.push(value.trim().to_ascii_uppercase());
-                overrides = false;
-            }
-            "END" => {
-                if open.pop().as_deref() == Some("VTODO") {
-                    if !overrides && first_plain.is_none() {
-                        first_plain = Some(index);
-                    }
-                    index += 1;
-                }
-            }
-            "RECURRENCE-ID" if open.last().is_some_and(|c| c == "VTODO") => overrides = true,
-            _ => {}
-        }
-    }
-    first_plain.unwrap_or(0)
+    crate::ical::master(text, "VTODO")
 }
 
 /// The task in `text` with `edits` made, and its stamps (`DTSTAMP`, `LAST-MODIFIED`) of `now`; the rest
 /// of the object, other tasks in it included, as it was.
 pub fn apply(text: &str, edits: &[Edit], now: DateTime<Utc>) -> String {
     let stamps = Edit { names: vec!["DTSTAMP", "LAST-MODIFIED"], lines: vec![format!("DTSTAMP:{}", stamp(now)), format!("LAST-MODIFIED:{}", stamp(now))] };
-    let all: Vec<&Edit> = edits.iter().chain(std::iter::once(&stamps)).collect();
+    // Reminders are components, not lines of the task: made apart, after the rest (the last asked wins).
+    let is_trigger = |l: &String| l.get(..7).is_some_and(|h| h.eq_ignore_ascii_case("TRIGGER"));
+    let alarms: Option<Vec<Trigger>> = edits.iter().rev().find(|e| e.names.contains(&"VALARM")).map(|e| e.lines.iter().filter(|l| is_trigger(l)).filter_map(|l| Trigger::of_line(l)).collect());
+    let lines: Vec<Edit> = edits.iter().map(|e| Edit { names: e.names.iter().copied().filter(|n| *n != "VALARM").collect(), lines: e.lines.iter().filter(|l| !is_trigger(l)).cloned().collect() }).collect();
+    let all: Vec<&Edit> = lines.iter().chain(std::iter::once(&stamps)).collect();
     let target = master(text);
     let (mut out, mut open, mut index) = (Vec::new(), Vec::<String>::new(), 0);
     for line in unfold(text) {
@@ -337,7 +348,11 @@ pub fn apply(text: &str, edits: &[Edit], now: DateTime<Utc>) -> String {
         }
         out.push(line);
     }
-    fold(&out)
+    let text = fold(&out);
+    match alarms {
+        Some(a) => with_alarms(&text, "VTODO", &a),
+        None => text,
+    }
 }
 
 /// A new calendar object holding one task with this `uid` and `edits`.
@@ -440,8 +455,38 @@ mod tests {
         assert_eq!(t.due.as_ref().map(|d| (d.value.as_str(), d.date_only)), Some(("20261201", true)));
         assert_eq!(t.categories, ["home", "bills"]);
         assert_eq!(t.parent.as_deref(), Some("t0"));
-        assert!(t.alarms);
+        assert!(matches!(t.alarms[..], [Alarm { trigger: Some(crate::ical::Trigger::End(-3600)), .. }]));
+        assert_eq!((t.description.as_str(), t.alarms[0].description.as_str()), ("", "Rent"), "the alarm's own lines are not the task's");
         assert!(parse("BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:e\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n").is_none(), "an event is not a task");
+    }
+
+    #[test]
+    fn a_task_rings_from_its_due_time_until_done() {
+        let t = parse(PHONE).unwrap();
+        // Due on 1 December, a day alone: its midnight here, an hour before.
+        let due = moment(t.due.as_ref().unwrap()).unwrap();
+        assert_eq!(t.reminders(due - Duration::days(1), due), [due - Duration::hours(1)]);
+        assert!(t.reminders(due - Duration::hours(1), due).is_empty(), "after `from` only");
+        let done = parse(&PHONE.replace("PRIORITY:1", "STATUS:COMPLETED")).unwrap();
+        assert!(done.reminders(due - Duration::days(1), due).is_empty());
+        let emailed = parse(&PHONE.replace("ACTION:DISPLAY", "ACTION:EMAIL")).unwrap();
+        assert!(emailed.reminders(due - Duration::days(1), due).is_empty(), "only those shown");
+    }
+
+    #[test]
+    fn reminders_are_set_from_the_due_time_and_merged_again() {
+        let now = at(2026, 10, 1);
+        let set = apply(PHONE, &[Edit::alarms(&[Trigger::End(-3600), Trigger::End(0)]), Edit::priority(5)], now);
+        let t = parse(&set).unwrap();
+        assert_eq!((t.alarms.iter().map(|a| a.trigger.clone().unwrap()).collect::<Vec<_>>(), t.priority), (vec![Trigger::End(-3600), Trigger::End(0)], 5));
+        assert!(set.contains("DESCRIPTION:Rent"), "the one there stays as written");
+        assert!(!set.contains("\r\nTRIGGER:PT0S\r\nEND:VTODO"), "no trigger line in the task itself");
+        // The change, read back from the text, made again on another version of the task.
+        let again = Edit::from_text(&set, &["VALARM"]);
+        let other = apply(&PHONE.replace("PRIORITY:1", "PRIORITY:9"), &[again], now);
+        assert_eq!(parse(&other).unwrap().alarms.len(), 2);
+        let cleared = apply(&set, &[Edit::alarms(&[])], now);
+        assert!(parse(&cleared).unwrap().alarms.is_empty());
     }
 
     #[test]

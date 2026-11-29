@@ -64,6 +64,33 @@ pub enum PageAction {
     Add,
 }
 
+/// The reminder new events start with, at a time and all day, at the top of the Calendars page.
+/// Returns whether one changed.
+pub fn reminder_defaults(ui: &mut egui::Ui, t: &Tokens, timed: &mut Option<i64>, all_day: &mut Option<i64>) -> bool {
+    use beavermail_carddav::ical::Trigger;
+    let mut changed = false;
+    ui.add_space(20.0);
+    ui.label(RichText::new("Reminders").size(theme::SUBTITLE).family(theme::bold()));
+    ui.label(RichText::new("What a new event is set to remind you of; each event's own can be changed in it.").color(t.text_dim));
+    ui.add_space(4.0);
+    crate::form_grid(ui, "reminder_defaults", |ui| {
+        for (name, value, offered, whole) in [("Events at a time", &mut *timed, &crate::reminders::TIMED[..], false), ("All-day events", &mut *all_day, &crate::reminders::ALL_DAY[..], true)] {
+            ui.label(name);
+            let shown = |v: Option<i64>| v.map_or_else(|| "None".to_owned(), |s| crate::reminders::label(&Trigger::Start(s), whole, false));
+            egui::ComboBox::from_id_salt(("reminder_default", name)).width(crate::FIELD_WIDTH).selected_text(shown(*value)).show_ui(ui, |ui| {
+                for choice in std::iter::once(None).chain(offered.iter().map(|s| Some(*s))) {
+                    if ui.selectable_label(*value == choice, shown(choice)).clicked() && *value != choice {
+                        *value = choice;
+                        changed = true;
+                    }
+                }
+            });
+            ui.end_row();
+        }
+    });
+    changed
+}
+
 /// The Calendars page of Settings: each server with its calendars (colour, name, default, remove),
 /// its password and Remove server. Returns whether a calendar changed, and what else to do.
 pub fn page(ui: &mut egui::Ui, t: &Tokens, calendars: &mut [CalendarSource], logins: &mut std::collections::HashMap<String, Login>) -> (bool, Option<PageAction>) {

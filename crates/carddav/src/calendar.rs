@@ -7,7 +7,7 @@ use rrule::RRuleSet;
 
 use std::collections::{HashMap, HashSet};
 
-use crate::ical::{Event, When, parse};
+use crate::ical::{Event, Trigger, When, moment, parse};
 use crate::todo::{self, Edit};
 use crate::{Client, Found, Kind, Remote, Synced, Written};
 use beavermail_core::MailError;
@@ -147,7 +147,7 @@ pub fn sync(calendar: &Calendar, store: &Store) -> Result<Synced, MailError> {
 }
 
 /// Every property a change made here can touch, for reading back the names stored with a task.
-const TOUCHABLE: [&str; 14] = ["SUMMARY", "DESCRIPTION", "DUE", "DURATION", "DTSTART", "STATUS", "COMPLETED", "PERCENT-COMPLETE", "PRIORITY", "CATEGORIES", "RELATED-TO", "X-APPLE-SORT-ORDER", "URL", "UID"];
+const TOUCHABLE: [&str; 15] = ["SUMMARY", "DESCRIPTION", "DUE", "DURATION", "DTSTART", "STATUS", "COMPLETED", "PERCENT-COMPLETE", "PRIORITY", "CATEGORIES", "RELATED-TO", "X-APPLE-SORT-ORDER", "URL", "UID", "VALARM"];
 
 /// When an iCalendar object happens, for the archive: its first start and the end of its last
 /// occurrence, open for one that repeats (worked out when shown, see [`occurrences`]).
@@ -197,6 +197,38 @@ pub fn occurrences(events: &[Event], from: DateTime<Utc>, to: DateTime<Utc>) -> 
         push(&mut out, event, at, length(event, at), from, to);
     }
     out.sort_by_key(|o| (o.start, o.end));
+    out
+}
+
+/// The reminders of `events` (as for [`occurrences`]) that go off after `from`, up to `to` included:
+/// when each goes off, with its occurrence, earliest first.
+pub fn reminders(events: &[Event], from: DateTime<Utc>, to: DateTime<Utc>) -> Vec<(DateTime<Utc>, Occurrence)> {
+    // The occurrences whose alarms can fall in the range: as far after it as the earliest alarm goes
+    // before its start, as far before it as the latest (its repetitions too) goes after its end.
+    let (mut before, mut after) = (0, 0);
+    for alarm in events.iter().flat_map(|e| &e.alarms) {
+        if let Some(Trigger::Start(s) | Trigger::End(s)) = alarm.trigger {
+            (before, after) = (before.max(-s), after.max(s + alarm.span()));
+        }
+    }
+    let mut out = Vec::new();
+    for o in occurrences(events, from - Duration::seconds(after), to + Duration::seconds(before)) {
+        // A day alone starts at its midnight here (see `moment`), not in UTC.
+        let day = |t: DateTime<Utc>| moment(&When { value: t.format("%Y%m%d").to_string(), tzid: None, date_only: true });
+        let (start, end) = if o.all_day { (day(o.start), day(o.end)) } else { (Some(o.start), Some(o.end)) };
+        for alarm in o.event.alarms.iter().filter(|a| !matches!(a.trigger, Some(Trigger::At(_)))) {
+            out.extend(alarm.times(start, end).into_iter().filter(|at| *at > from && *at <= to).map(|at| (at, o.clone())));
+        }
+    }
+    // One at a set moment goes off for the event's first occurrence only.
+    for event in events.iter().filter(|e| e.status != "CANCELLED") {
+        for alarm in event.alarms.iter().filter(|a| matches!(a.trigger, Some(Trigger::At(_)))) {
+            let Some(start) = event.start.as_ref().and_then(When::utc) else { continue };
+            let o = Occurrence { uid: event.uid.clone(), start, end: start + length(event, start), all_day: event.start.as_ref().is_some_and(|s| s.date_only), event: event.clone() };
+            out.extend(alarm.times(None, None).into_iter().filter(|at| *at > from && *at <= to).map(|at| (at, o.clone())));
+        }
+    }
+    out.sort_by_key(|(at, o)| (*at, o.start));
     out
 }
 
@@ -280,5 +312,33 @@ mod tests {
         assert_eq!(starts(every_minute, day(2026, 10, 12), day(2026, 10, 20)).len(), usize::from(MOST), "capped");
         let cancelled = "BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:c\nSTATUS:CANCELLED\nDTSTART:20261012T090000Z\nEND:VEVENT\nEND:VCALENDAR\n";
         assert!(starts(cancelled, day(2026, 10, 1), day(2026, 11, 1)).is_empty());
+    }
+
+    #[test]
+    fn reminders_go_off_for_each_occurrence_unless_dismissed_elsewhere() {
+        let alarm = |trigger: &str| format!("BEGIN:VALARM\nACTION:DISPLAY\nDESCRIPTION:x\n{trigger}\nEND:VALARM\n");
+        let weekly = WEEKLY.replacen("END:VEVENT", &format!("{}END:VEVENT", alarm("TRIGGER:-PT15M")), 1);
+        let rang = |text: &str, from, to| reminders(&parse(text).events, from, to).iter().map(|(at, o)| format!("{} {}", at.format("%m-%d %H:%M"), o.event.summary)).collect::<Vec<_>>();
+        // 09:00 in Rome is 07:00 UTC before the change of time, 08:00 after; the moved occurrence has no alarm of its own.
+        assert_eq!(rang(&weekly, day(2026, 10, 1), day(2026, 11, 30)), ["10-19 06:45 Standup", "11-09 07:45 Standup"]);
+        assert_eq!(rang(&weekly, Utc.with_ymd_and_hms(2026, 10, 19, 6, 45, 0).unwrap(), day(2026, 11, 1)), Vec::<String>::new(), "after `from` only");
+        let acked = weekly.replace("DESCRIPTION:x", "DESCRIPTION:x\nACKNOWLEDGED:20261020T000000Z");
+        assert_eq!(rang(&acked, day(2026, 10, 1), day(2026, 11, 30)), ["11-09 07:45 Standup"], "dismissed elsewhere up to then");
+        let all_day = format!("BEGIN:VCALENDAR\nBEGIN:VEVENT\nUID:d\nSUMMARY:Trip\nDTSTART;VALUE=DATE:20261012\n{}{}END:VEVENT\nEND:VCALENDAR\n", alarm("TRIGGER:-PT15H"), alarm("TRIGGER;VALUE=DATE-TIME:20261001T080000Z"));
+        let local_nine = chrono::Local.with_ymd_and_hms(2026, 10, 11, 9, 0, 0).unwrap().with_timezone(&Utc).format("%m-%d %H:%M").to_string();
+        assert_eq!(rang(&all_day, day(2026, 9, 1), day(2026, 11, 1)), ["10-01 08:00 Trip".to_owned(), format!("{local_nine} Trip")], "a set moment, and the day before at 9:00 here");
+        let mailed = all_day.replace("ACTION:DISPLAY", "ACTION:EMAIL");
+        assert!(rang(&mailed, day(2026, 9, 1), day(2026, 11, 1)).is_empty(), "only those shown");
+    }
+
+    #[test]
+    fn every_property_an_edit_touches_is_read_back_for_a_merge() {
+        let now = day(2026, 10, 1);
+        let due = When { value: "20261012".into(), tzid: None, date_only: true };
+        let task = todo::Task { start: Some(When { value: "20261020".into(), tzid: None, date_only: true }), ..Default::default() };
+        let edits = [Edit::summary("x"), Edit::description("x"), Edit::due(&task, Some(&due)), Edit::done(true, now), Edit::priority(1), Edit::categories(&["x".into()]), Edit::parent(Some("p")), Edit::sort(1), Edit::message("m@example.org"), Edit::alarms(&[])];
+        for name in Edit::touched(&edits) {
+            assert!(TOUCHABLE.contains(&name), "{name} would be lost when merged");
+        }
     }
 }

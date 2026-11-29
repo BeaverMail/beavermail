@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! iCalendar (RFC 5545): what BeaverMail shows of the events of a calendar object or of an invitation.
-//! Lines are read as vCard's are (folding, quoted parameters, escapes); alarms, time zone definitions
-//! and other components are skipped.
+//! Lines are read as vCard's are (folding, quoted parameters, escapes); time zone definitions and
+//! other components are skipped.
 
 use chrono::{DateTime, Local, NaiveDate, NaiveDateTime, TimeZone, Utc};
 
@@ -38,6 +38,216 @@ pub struct Event {
     pub sequence: i64,
     pub organizer: Option<Person>,
     pub attendees: Vec<Person>,
+    pub alarms: Vec<Alarm>,
+}
+
+/// A reminder (`VALARM`) of an event or a task.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Alarm {
+    /// `None` when its `TRIGGER` is missing or cannot be read: it never goes off.
+    pub trigger: Option<Trigger>,
+    /// `DISPLAY`, `AUDIO`, `EMAIL`, `NONE`…
+    pub action: String,
+    pub description: String,
+    /// When it was last dismissed, in another app (RFC 9074).
+    pub acknowledged: Option<When>,
+    /// Goes off again this many times (`REPEAT`), every `every` seconds (`DURATION`).
+    pub repeat: u32,
+    pub every: i64,
+}
+
+/// When an alarm goes off: seconds from the start or from the end (negative before), or at a moment.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Trigger {
+    Start(i64),
+    End(i64),
+    At(When),
+}
+
+/// The most times one alarm goes off again: a `REPEAT` of thousands stops here.
+const MOST_REPEATS: u32 = 100;
+
+impl Alarm {
+    /// Whether it is shown (or rung) here: not one that only mails, runs something or does nothing.
+    pub fn shown(&self) -> bool {
+        matches!(self.action.as_str(), "DISPLAY" | "AUDIO")
+    }
+
+    /// How long after its first time it goes off for the last, in seconds.
+    pub fn span(&self) -> i64 {
+        if self.every > 0 { self.every * i64::from(self.repeat.min(MOST_REPEATS)) } else { 0 }
+    }
+
+    /// When it goes off for an occurrence from `start` to `end`, each repetition included; none for one
+    /// not shown here, and none up to when it was dismissed elsewhere.
+    pub fn times(&self, start: Option<DateTime<Utc>>, end: Option<DateTime<Utc>>) -> Vec<DateTime<Utc>> {
+        let first = match self.trigger.as_ref().filter(|_| self.shown()) {
+            Some(Trigger::Start(s)) => start.map(|t| t + chrono::Duration::seconds(*s)),
+            Some(Trigger::End(s)) => end.map(|t| t + chrono::Duration::seconds(*s)),
+            Some(Trigger::At(w)) => w.utc(),
+            None => None,
+        };
+        let Some(first) = first else { return Vec::new() };
+        let repeats = if self.every > 0 { self.repeat.min(MOST_REPEATS) } else { 0 };
+        let acknowledged = self.acknowledged.as_ref().and_then(When::utc);
+        (0..=i64::from(repeats)).map(|n| first + chrono::Duration::seconds(self.every * n)).filter(|t| acknowledged.is_none_or(|ack| ack < *t)).collect()
+    }
+}
+
+impl Trigger {
+    /// Its `TRIGGER` line.
+    pub fn line(&self) -> String {
+        match self {
+            Self::Start(s) => format!("TRIGGER:{}", duration_text(*s)),
+            Self::End(s) => format!("TRIGGER;RELATED=END:{}", duration_text(*s)),
+            Self::At(w) => format!("TRIGGER;VALUE=DATE-TIME:{}", w.utc().map_or_else(|| w.value.clone(), |t| t.format("%Y%m%dT%H%M%SZ").to_string())),
+        }
+    }
+
+    /// The trigger of a `TRIGGER` line.
+    pub fn of_line(line: &str) -> Option<Self> {
+        let (name, params, value) = property(line)?;
+        let mut alarm = Alarm::default();
+        read_alarm(&mut alarm, &name, &params, value);
+        alarm.trigger
+    }
+}
+
+/// Seconds as an iCalendar duration: `-PT15M`, `P1D`, `-P6DT15H`, `-P1W`, `PT0S`.
+pub fn duration_text(seconds: i64) -> String {
+    let sign = if seconds < 0 { "-" } else { "" };
+    let s = seconds.unsigned_abs();
+    if s == 0 {
+        return "PT0S".into();
+    }
+    if s.is_multiple_of(7 * 86_400) {
+        return format!("{sign}P{}W", s / (7 * 86_400));
+    }
+    let (days, hours, minutes, secs) = (s / 86_400, s % 86_400 / 3600, s % 3600 / 60, s % 60);
+    let mut out = format!("{sign}P");
+    if days > 0 {
+        out.push_str(&format!("{days}D"));
+    }
+    if hours + minutes + secs > 0 {
+        out.push('T');
+        for (n, unit) in [(hours, 'H'), (minutes, 'M'), (secs, 'S')] {
+            if n > 0 {
+                out.push_str(&format!("{n}{unit}"));
+            }
+        }
+    }
+    out
+}
+
+/// The position, among the `component`s of `text`, of the first that is not an occurrence changed on
+/// its own (no `RECURRENCE-ID`): the event or task itself.
+pub(crate) fn master(text: &str, component: &str) -> usize {
+    let (mut open, mut index, mut overrides, mut first_plain) = (Vec::<String>::new(), 0, false, None);
+    for line in unfold(text) {
+        let Some((name, _, value)) = property(&line) else { continue };
+        match name.as_str() {
+            "BEGIN" => {
+                open.push(value.trim().to_ascii_uppercase());
+                overrides = false;
+            }
+            "END" => {
+                if open.pop().as_deref() == Some(component) {
+                    if !overrides && first_plain.is_none() {
+                        first_plain = Some(index);
+                    }
+                    index += 1;
+                }
+            }
+            "RECURRENCE-ID" if open.last().is_some_and(|c| c == component) => overrides = true,
+            _ => {}
+        }
+    }
+    first_plain.unwrap_or(0)
+}
+
+/// `text` with the alarms shown here (see [`Alarm::shown`]) of its event or task itself (`component`,
+/// `VEVENT` or `VTODO`) made `wanted`: one already there with a wanted trigger stays as written, the
+/// others go, and the wanted ones missing are added. Alarms that only mail or do nothing stay, and so
+/// do those of occurrences changed on their own.
+pub fn with_alarms(text: &str, component: &str, wanted: &[Trigger]) -> String {
+    let target = master(text, component);
+    let mut left: Vec<Trigger> = wanted.to_vec();
+    let (mut out, mut open, mut index) = (Vec::new(), Vec::<String>::new(), 0);
+    let mut block: Option<Vec<String>> = None;
+    for line in unfold(text) {
+        let Some((name, _, value)) = property(&line) else {
+            if !line.is_empty() {
+                block.as_mut().unwrap_or(&mut out).push(line);
+            }
+            continue;
+        };
+        let in_target = open.last().is_some_and(|c| c == component) && index == target;
+        match name.as_str() {
+            "BEGIN" if in_target && value.trim().eq_ignore_ascii_case("VALARM") => {
+                open.push("VALARM".into());
+                block = Some(vec![line]);
+                continue;
+            }
+            "BEGIN" => open.push(value.trim().to_ascii_uppercase()),
+            "END" => {
+                let closed = open.pop();
+                if closed.as_deref() == Some("VALARM")
+                    && let Some(mut lines) = block.take()
+                {
+                    lines.push(line);
+                    let mut alarm = Alarm::default();
+                    for l in &lines {
+                        if let Some((name, params, value)) = property(l) {
+                            read_alarm(&mut alarm, &name, &params, value);
+                        }
+                    }
+                    let keep = !alarm.shown() || alarm.trigger.as_ref().and_then(|t| left.iter().position(|w| w == t)).map(|at| left.remove(at)).is_some();
+                    if keep {
+                        out.extend(lines);
+                    }
+                    continue;
+                }
+                if closed.as_deref() == Some(component) {
+                    if index == target {
+                        for trigger in left.drain(..) {
+                            out.extend(["BEGIN:VALARM".to_owned(), "ACTION:DISPLAY".to_owned(), "DESCRIPTION:Reminder".to_owned(), trigger.line(), "END:VALARM".to_owned()]);
+                        }
+                    }
+                    index += 1;
+                }
+            }
+            _ => {}
+        }
+        block.as_mut().unwrap_or(&mut out).push(line);
+    }
+    fold(&out)
+}
+
+/// A property of an alarm being read.
+pub(crate) fn read_alarm(alarm: &mut Alarm, name: &str, params: &Params, value: &str) {
+    match name {
+        "TRIGGER" if param(params, "VALUE").is_some_and(|v| v.eq_ignore_ascii_case("DATE-TIME")) => alarm.trigger = Some(Trigger::At(when(params, value))),
+        "TRIGGER" => {
+            let end = param(params, "RELATED").is_some_and(|r| r.eq_ignore_ascii_case("END"));
+            alarm.trigger = duration(value).map(|s| if end { Trigger::End(s) } else { Trigger::Start(s) });
+        }
+        "ACTION" => alarm.action = value.trim().to_ascii_uppercase(),
+        "DESCRIPTION" => alarm.description = unescape(value),
+        "ACKNOWLEDGED" => alarm.acknowledged = Some(when(params, value)),
+        "REPEAT" => alarm.repeat = value.trim().parse().unwrap_or(0),
+        "DURATION" => alarm.every = duration(value).unwrap_or(0).max(0),
+        _ => {}
+    }
+}
+
+/// The moment a start or an end stands for, for its alarms: a date alone is its midnight here, as
+/// other calendars ring a reminder "the day before at 9:00".
+pub fn moment(w: &When) -> Option<DateTime<Utc>> {
+    if !w.date_only {
+        return w.utc();
+    }
+    let day = NaiveDate::parse_from_str(w.value.get(..8)?, "%Y%m%d").ok()?;
+    Local.from_local_datetime(&day.and_hms_opt(0, 0, 0)?).earliest().map(|t| t.with_timezone(&Utc))
 }
 
 /// An organiser or an attendee.
@@ -221,6 +431,7 @@ pub fn parse(text: &str) -> Calendar {
     // Components open now: only the properties of a VEVENT itself (not of an alarm inside it) count.
     let mut open: Vec<String> = Vec::new();
     let mut event: Option<Event> = None;
+    let mut alarm: Option<Alarm> = None;
     for line in unfold(text) {
         let Some((name, params, value)) = property(&line) else { continue };
         match name.as_str() {
@@ -229,19 +440,30 @@ pub fn parse(text: &str) -> Calendar {
                 if component == "VEVENT" && open.last().is_some_and(|c| c == "VCALENDAR") {
                     event = Some(Event::default());
                 }
+                if component == "VALARM" && event.is_some() && open.last().is_some_and(|c| c == "VEVENT") {
+                    alarm = Some(Alarm::default());
+                }
                 open.push(component);
                 continue;
             }
             "END" => {
-                if open.pop().as_deref() == Some("VEVENT")
-                    && let Some(done) = event.take()
-                {
-                    calendar.events.push(done);
+                match open.pop().as_deref() {
+                    Some("VEVENT") => calendar.events.extend(event.take()),
+                    Some("VALARM") => {
+                        if let (Some(a), Some(e)) = (alarm.take(), event.as_mut()) {
+                            e.alarms.push(a);
+                        }
+                    }
+                    _ => {}
                 }
                 continue;
             }
             "METHOD" if open.last().is_some_and(|c| c == "VCALENDAR") => calendar.method = value.trim().to_ascii_uppercase(),
             _ => {}
+        }
+        if let Some(a) = alarm.as_mut().filter(|_| open.last().is_some_and(|c| c == "VALARM")) {
+            read_alarm(a, &name, &params, value);
+            continue;
         }
         let Some(e) = event.as_mut().filter(|_| open.last().is_some_and(|c| c == "VEVENT")) else { continue };
         match name.as_str() {
@@ -350,6 +572,8 @@ pub struct Draft {
     pub description: String,
     pub start: When,
     pub end: When,
+    /// The reminders it has from now on (see [`with_alarms`]); `None` leaves them as they are.
+    pub alarms: Option<Vec<Trigger>>,
 }
 
 /// The properties a [`Draft`] sets; an event written over keeps all the others (people, alarms…).
@@ -371,7 +595,11 @@ pub fn written(old: Option<&str>, uid: &str, draft: &Draft, now: DateTime<Utc>) 
         let mut out = vec!["BEGIN:VCALENDAR".to_owned(), "VERSION:2.0".to_owned(), "PRODID:-//BeaverMail//Calendar//EN".to_owned(), "BEGIN:VEVENT".to_owned(), format!("UID:{uid}"), format!("CREATED:{stamp}"), "SEQUENCE:0".to_owned()];
         out.extend(drafted);
         out.extend(["END:VEVENT".to_owned(), "END:VCALENDAR".to_owned()]);
-        return fold(&out);
+        let text = fold(&out);
+        return match &draft.alarms {
+            Some(a) => with_alarms(&text, "VEVENT", a),
+            None => text,
+        };
     };
     let sequence = parse(old).events.first().map_or(0, |e| e.sequence) + 1;
     let (mut out, mut open) = (Vec::new(), Vec::<String>::new());
@@ -393,7 +621,11 @@ pub fn written(old: Option<&str>, uid: &str, draft: &Draft, now: DateTime<Utc>) 
         }
         out.push(line);
     }
-    fold(&out)
+    let text = fold(&out);
+    match &draft.alarms {
+        Some(a) => with_alarms(&text, "VEVENT", a),
+        None => text,
+    }
 }
 
 /// Lines folded at 75 octets (RFC 5545 3.1), never inside a character, ending in CRLF.
@@ -467,6 +699,7 @@ mod tests {
             description: "Bring\nthe plan".replace("\\n", "\n"),
             start: When { value: "20261012T110000Z".into(), tzid: None, date_only: false },
             end: When { value: "20261012T120000Z".into(), tzid: None, date_only: false },
+            alarms: None,
         };
         let new = written(None, "lunch-1@example.org", &draft, now);
         let e = &parse(&new).events[0];
@@ -494,5 +727,46 @@ mod tests {
         assert_eq!(windows.utc().map(|t| t.to_rfc3339()), Some("2026-01-15T08:00:00+00:00".into()));
         assert_eq!(zone("/mozilla.org/20050126_1/Europe/Rome"), Some(chrono_tz::Europe::Rome));
         assert_eq!([duration("PT1H30M"), duration("P1D"), duration("-PT15M"), duration("P1W"), duration("P1DT2H"), duration("1H")], [Some(5_400), Some(86_400), Some(-900), Some(604_800), Some(93_600), None]);
+    }
+
+    #[test]
+    fn a_duration_is_written_as_read() {
+        for (seconds, text) in [(-900, "-PT15M"), (0, "PT0S"), (86_400, "P1D"), (-54_000, "-PT15H"), (-572_400, "-P6DT15H"), (-604_800, "-P1W"), (5_430, "PT1H30M30S")] {
+            assert_eq!(duration_text(seconds), text);
+            assert_eq!(duration(text), Some(seconds));
+        }
+        assert_eq!(Trigger::of_line(&Trigger::End(-3600).line()), Some(Trigger::End(-3600)));
+        let at = Trigger::At(When { value: "20261012T080000Z".into(), tzid: None, date_only: false });
+        assert_eq!((at.line().as_str(), Trigger::of_line(&at.line())), ("TRIGGER;VALUE=DATE-TIME:20261012T080000Z", Some(at)));
+    }
+
+    #[test]
+    fn alarms_are_set_keeping_those_unchanged_and_those_not_shown_here() {
+        let text = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:a\r\nSUMMARY:Standup\r\nDTSTART:20261012T090000Z\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nDESCRIPTION:Standup\r\nX-EXAMPLE-ALARM:kept\r\nTRIGGER;RELATED=START:-PT15M\r\nEND:VALARM\r\nBEGIN:VALARM\r\nACTION:EMAIL\r\nDESCRIPTION:mail\r\nTRIGGER:-P1D\r\nEND:VALARM\r\nBEGIN:VALARM\r\nACTION:AUDIO\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:a\r\nRECURRENCE-ID:20261019T090000Z\r\nDTSTART:20261019T100000Z\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT30M\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let set = with_alarms(text, "VEVENT", &[Trigger::Start(-900), Trigger::Start(-3600)]);
+        let events = parse(&set).events;
+        let triggers = |e: &Event| e.alarms.iter().map(|a| (a.action.clone(), a.trigger.clone().unwrap())).collect::<Vec<_>>();
+        assert_eq!(triggers(&events[0]), [("DISPLAY".into(), Trigger::Start(-900)), ("EMAIL".into(), Trigger::Start(-86_400)), ("DISPLAY".into(), Trigger::Start(-3600))], "the 5 minutes one went, an hour added");
+        assert!(set.contains("X-EXAMPLE-ALARM:kept"), "one unchanged stays as written");
+        assert_eq!(triggers(&events[1]), [("DISPLAY".into(), Trigger::Start(-1800))], "a changed occurrence keeps its own");
+        let none = parse(&with_alarms(text, "VEVENT", &[])).events;
+        assert_eq!(triggers(&none[0]), [("EMAIL".into(), Trigger::Start(-86_400))]);
+        // A new event, and one written over, take the draft's.
+        let draft = Draft { summary: "Off".into(), start: When { value: "20261012".into(), tzid: None, date_only: true }, end: When { value: "20261013".into(), tzid: None, date_only: true }, alarms: Some(vec![Trigger::Start(-54_000)]), ..Default::default() };
+        let now = Utc.with_ymd_and_hms(2026, 10, 1, 8, 0, 0).unwrap();
+        let new = written(None, "n", &draft, now);
+        assert_eq!(parse(&new).events[0].alarms[0].trigger, Some(Trigger::Start(-54_000)));
+        let kept = written(Some(&new), "n", &Draft { alarms: None, ..draft.clone() }, now);
+        assert_eq!(parse(&kept).events[0].alarms.len(), 1, "none asked: as they were");
+    }
+
+    #[test]
+    fn an_alarm_goes_off_again_as_it_repeats_until_dismissed() {
+        let text = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:r\r\nDTSTART:20261012T090000Z\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\nREPEAT:2\r\nDURATION:PT5M\r\nACKNOWLEDGED:20261012T084600Z\r\nEND:VALARM\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+        let alarm = &parse(text).events[0].alarms[0];
+        let start = Utc.with_ymd_and_hms(2026, 10, 12, 9, 0, 0).unwrap();
+        let times: Vec<String> = alarm.times(Some(start), None).iter().map(|t| t.format("%H:%M").to_string()).collect();
+        assert_eq!(times, ["08:50", "08:55"], "08:45 dismissed elsewhere, then every 5 minutes twice");
+        assert_eq!(alarm.span(), 600);
     }
 }

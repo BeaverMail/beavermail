@@ -6,7 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use beavermail_carddav::ical::When;
+use beavermail_carddav::ical::{Trigger, When};
 use beavermail_carddav::todo::{Edit, Task};
 use chrono::{Datelike, Duration, Local, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Timelike, Utc};
 use eframe::egui::{self, Align, Align2, Color32, CornerRadius, FontId, Layout, Rect, RichText, Sense, pos2, vec2};
@@ -664,6 +664,21 @@ pub fn details(ui: &mut egui::Ui, t: &Tokens, s: &Shown, children: &[&Shown], li
                 action = Some(TaskAction::Change(s.id, edits));
             }
             ui.end_row();
+            ui.label("Reminders");
+            ui.scope(|ui| {
+                ui.set_max_width(width);
+                let current: Vec<Trigger> = task.alarms.iter().filter(|a| a.shown()).filter_map(|a| a.trigger.clone()).collect();
+                let day = task.due.as_ref().is_some_and(|d| d.date_only);
+                if task.due.is_none() && current.is_empty() {
+                    ui.label(RichText::new("Set a due date first").color(t.text_dim)).on_hover_text("A task's reminders go off from when it is due");
+                    return;
+                }
+                let offered: Vec<Trigger> = if task.due.is_none() { Vec::new() } else { if day { &crate::reminders::ALL_DAY[..] } else { &crate::reminders::TIMED[..] }.iter().map(|s| Trigger::End(*s)).collect() };
+                if let Some(alarms) = crate::reminders::chips(ui, t, &format!("task_reminders_{}", s.id), &current, &offered, day, true) {
+                    action = Some(TaskAction::Change(s.id, vec![Edit::alarms(&alarms)]));
+                }
+            });
+            ui.end_row();
             ui.label("Priority");
             let names = [(0u8, "None"), (9, "Low"), (5, "Medium"), (1, "High")];
             let current = match task.priority {
@@ -764,9 +779,6 @@ pub fn details(ui: &mut egui::Ui, t: &Tokens, s: &Shown, children: &[&Shown], li
     ui.add_space(16.0);
     if task.repeats() {
         views::note(ui, Icon::Repeat, t.text_dim, "Repeats: ticking it leaves a done copy and moves it to the next date", "The repeat itself is changed in the app it was made in");
-    }
-    if task.alarms {
-        views::note(ui, Icon::CircleAlert, t.text_dim, "Has reminders set in another app", "They are kept as they are");
     }
     if !s.writable {
         views::note(ui, Icon::Lock, t.text_dim, "Read-only list: nothing can be changed here", "");

@@ -21,6 +21,7 @@ computer, remote content stays blocked, and it works offline. Written in Rust wi
 - Calendar: week, month and agenda over CalDAV or on this computer; events made and changed here; invitations answered from mail; calendars renamed, recoloured and their servers' passwords changed in Settings.
 - Attachments: every file of the downloaded mail, encrypted mail included, found by name, sender or kind, as a list or a grid of pictures.
 - Tasks: lists over CalDAV (made here when a server has none), grouped by due date and put in order by dragging, with subtasks, labels and priority; changes kept offline and merged with those made elsewhere.
+- Reminders of events and tasks: set in their editors (a default for new events in Settings), shown as system notifications and in a panel with Open, Snooze and Dismiss, those missed while the app was closed included.
 
 Keys (Ctrl+K lists every command): Up/Down, Page Up/Down, Home/End (with Shift, pick a range), F6, Enter,
 E, Delete, V (move to folder), U, P, S, T (make a task), 1–5, 0, `!`, C or Ctrl+N, R, A, F, `/`, Ctrl+Z, Ctrl+U, Ctrl+W, Ctrl+Tab, Ctrl+1–5 (Mail, Calendar, Tasks, Attachments, Contacts), Ctrl+, (Settings); in the calendar

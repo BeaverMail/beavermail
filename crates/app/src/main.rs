@@ -28,6 +28,7 @@ mod library;
 mod encryption;
 mod original;
 mod relocate;
+mod reminders;
 mod search_form;
 mod remote;
 mod screen;
@@ -172,6 +173,8 @@ enum Event {
     BooksFound(Result<Vec<beavermail_carddav::Found>, String>),
     /// Everyone the user has written to, for the address fields.
     Contacts(Result<Vec<beavermail_store::Contact>, MailError>),
+    /// A reminder's notification was clicked: (its event's or task's UID, the occurrence's start, a task).
+    OpenReminder(String, i64, bool),
 }
 
 /// What the user pressed on an account's page in Settings.
@@ -1674,6 +1677,8 @@ struct BeaverApp {
     calendar_version: u64,
     /// The event whose details are open.
     calendar_open: Option<calview::Item>,
+    /// Where the event opened is drawn, for its details beside it; none when opened from elsewhere.
+    calendar_anchor: Option<egui::Rect>,
     /// The week view scrolls to the morning when it next shows a week.
     calendar_morning: bool,
     add_calendar: Option<books::AddBook>,
@@ -1695,6 +1700,11 @@ struct BeaverApp {
     task_folded: std::collections::HashSet<String>,
     /// The tasks of every list, read once per calendar version.
     task_cache: Option<(u64, Arc<Vec<tasks::Shown>>)>,
+    /// When to look for reminders next (Unix seconds), and the calendar version they were found in.
+    reminders_next: i64,
+    reminders_version: Option<u64>,
+    /// The events with reminders, of every calendar, read once per calendar version.
+    alarmed: Option<(u64, Arc<Vec<Vec<beavermail_carddav::ical::Event>>>)>,
     /// How many tasks are due today or overdue, for the rail: (calendar version, day, count).
     task_due: Option<(u64, chrono::NaiveDate, u32)>,
     /// Tasks deleted, gone for real when the Undo time is over: (their ids, then, what the toast says).
@@ -1933,6 +1943,7 @@ impl BeaverApp {
             calendar_cache: Vec::new(),
             calendar_version: 0,
             calendar_open: None,
+            calendar_anchor: None,
             calendar_morning: true,
             add_calendar: None,
             calendars_syncing: Default::default(),
@@ -1946,6 +1957,9 @@ impl BeaverApp {
             task_ticked: Default::default(),
             task_folded: Default::default(),
             task_cache: None,
+            reminders_next: 0,
+            reminders_version: None,
+            alarmed: None,
             task_due: None,
             task_deleting: None,
             confirm_task_delete: None,
@@ -4649,6 +4663,7 @@ impl BeaverApp {
                             }
                             SettingsPage::Calendars => {
                                 self.ensure_local_calendar();
+                                changed |= calendars::reminder_defaults(ui, t, &mut self.settings.reminder_timed, &mut self.settings.reminder_all_day);
                                 let (edited, action) = calendars::page(ui, t, &mut self.settings.calendars, &mut self.calendar_logins);
                                 if edited {
                                     changed = true;
@@ -6457,7 +6472,7 @@ impl BeaverApp {
         let now = chrono::Local::now();
         let minutes = minutes.unwrap_or(if day == now.date_naive() { (chrono::Timelike::hour(&now) + 1).min(23) * 60 } else { 9 * 60 });
         let calendar = self.settings.calendars.iter().find(|c| c.default && !c.read_only && c.events).or_else(|| self.settings.calendars.iter().find(|c| c.is_local())).map(|c| c.url.clone()).unwrap_or_default();
-        self.event_form = Some(event_form::EventForm::new(day, minutes, &calendar));
+        self.event_form = Some(event_form::EventForm::new(day, minutes, &calendar, (self.settings.reminder_timed, self.settings.reminder_all_day)));
     }
 
     /// Whether an event can be changed and deleted here, or why not. Only the user's own: not in a
@@ -6618,16 +6633,18 @@ impl BeaverApp {
             }
             calview::Invite::Remove => self.remove_event(&event.uid),
             calview::Invite::Add => self.put_event(&event.uid, beavermail_carddav::ical::as_kept(&ics), None),
-            calview::Invite::Show => self.show_event(&event.uid),
+            calview::Invite::Show => self.show_event(&event.uid, None),
             calview::Invite::Open(_) => {}
         }
     }
 
-    /// Shows the event with this UID in the Calendar section: its week, with its details open.
-    fn show_event(&mut self, uid: &str) {
+    /// Shows the event with this UID in the Calendar section: its week, with its details open; the
+    /// occurrence starting `at` (Unix seconds) when given, else its first.
+    fn show_event(&mut self, uid: &str, at: Option<i64>) {
         let Some(kept) = self.archive.events_with_uid(uid).unwrap_or_default().into_iter().next() else { return };
         let events = beavermail_carddav::ical::parse(&kept.ics).events;
-        let Some(start) = events.iter().find(|e| e.recurrence_id.is_none()).and_then(|e| e.start.as_ref()?.utc()) else { return };
+        let first = events.iter().find(|e| e.recurrence_id.is_none()).and_then(|e| e.start.as_ref()?.utc());
+        let Some(start) = at.and_then(|at| chrono::DateTime::from_timestamp(at, 0)).or(first) else { return };
         let day = start.with_timezone(&chrono::Local).date_naive();
         if let Some(calendar) = self.settings.calendars.iter_mut().find(|c| c.url == kept.calendar && !c.shown) {
             calendar.shown = true; // a hidden calendar would hide it
@@ -6636,7 +6653,157 @@ impl BeaverApp {
         (self.section, self.calendar_view, self.calendar_day, self.calendar_morning) = (Section::Calendar, calview::View::Week, day, true);
         self.calendar_month = day.with_day(1).unwrap_or(day);
         let (from, days) = calview::range(calview::View::Week, day);
-        self.calendar_open = self.calendar_items(from, days).iter().find(|i| i.occurrence.uid == uid).cloned();
+        // An all-day one starts at midnight UTC (see `When::utc`), its reminder at midnight here.
+        let this = |o: &beavermail_carddav::calendar::Occurrence| at.is_none_or(|at| o.start.timestamp() == at || (o.all_day && o.start.date_naive() == day));
+        self.calendar_open = self.calendar_items(from, days).iter().find(|i| i.occurrence.uid == uid && this(&i.occurrence)).cloned();
+        self.calendar_anchor = None;
+    }
+
+    /// Looks for the reminders of events and tasks gone off since the last look (while the app was
+    /// closed too): each is shown as the system's notification and kept in the panel until dismissed.
+    /// Again when the next one is due, or the calendars changed.
+    fn check_reminders(&mut self, ctx: &egui::Context) {
+        // Locked, the archive reads as empty: the look waits, or it would skip and drop reminders.
+        if self.vault.is_locked() {
+            return;
+        }
+        let now = chrono::Utc::now();
+        let secs = now.timestamp();
+        if secs < self.reminders_next && self.reminders_version == Some(self.calendar_version) {
+            ctx.request_repaint_after(std::time::Duration::from_secs((self.reminders_next - secs).clamp(1, 900) as u64));
+            return;
+        }
+        use beavermail_carddav::ical::moment;
+        let from = chrono::DateTime::from_timestamp(match self.settings.reminders_checked {
+            0 => secs,
+            checked => checked.min(secs),
+        }, 0)
+        .unwrap_or(now);
+        let horizon = now + chrono::Duration::days(1);
+        let mut next = secs + 15 * 60;
+        let mut gone_off: Vec<beavermail_core::Reminder> = Vec::new();
+        for events in self.alarmed_events().iter() {
+            for (at, o) in beavermail_carddav::calendar::reminders(events, from, horizon) {
+                if at > now {
+                    next = next.min(at.timestamp());
+                    continue;
+                }
+                // One missed while the app was closed, for an event over by now, is let go.
+                if at.timestamp() < secs - 60 && o.end <= now {
+                    continue;
+                }
+                let start = if o.all_day { moment(&beavermail_carddav::ical::When { value: o.start.format("%Y%m%d").to_string(), tzid: None, date_only: true }).unwrap_or(o.start) } else { o.start };
+                gone_off.push(beavermail_core::Reminder { uid: o.uid, task: false, title: o.event.summary, start: start.timestamp(), all_day: o.all_day, at: at.timestamp(), snoozed: None });
+            }
+        }
+        for s in self.shown_tasks().iter() {
+            let Some(due) = s.task.due.as_ref().or(s.task.start.as_ref()) else { continue };
+            for at in s.task.reminders(from, horizon) {
+                if at > now {
+                    next = next.min(at.timestamp());
+                    continue;
+                }
+                let start = moment(due).map_or(at.timestamp(), |d| d.timestamp());
+                gone_off.push(beavermail_core::Reminder { uid: s.task.uid.clone(), task: true, title: s.task.summary.clone(), start, all_day: due.date_only, at: at.timestamp(), snoozed: None });
+            }
+        }
+        let mut changed = !gone_off.is_empty();
+        let mut ring: Vec<beavermail_core::Reminder> = Vec::new();
+        for r in &mut self.settings.reminders {
+            match r.snoozed {
+                Some(until) if until <= secs => {
+                    r.snoozed = None;
+                    changed = true;
+                    ring.push(r.clone());
+                }
+                Some(until) => next = next.min(until),
+                None => {}
+            }
+        }
+        // The reminders of events and tasks deleted meanwhile go with them.
+        if self.reminders_version != Some(self.calendar_version) {
+            let tasks = self.shown_tasks();
+            let before = self.settings.reminders.len();
+            let archive = &self.archive;
+            self.settings.reminders.retain(|r| if r.task { tasks.iter().any(|s| s.task.uid == r.uid) } else { archive.events_with_uid(&r.uid).is_ok_and(|e| !e.is_empty()) });
+            changed |= self.settings.reminders.len() != before;
+        }
+        for r in gone_off {
+            if !self.settings.reminders.iter().any(|k| k.uid == r.uid && k.start == r.start && k.at == r.at) {
+                ring.push(r.clone());
+                self.settings.reminders.push(r);
+            }
+        }
+        (self.settings.reminders_checked, self.reminders_next, self.reminders_version) = (secs, next, Some(self.calendar_version));
+        if changed {
+            self.save_settings();
+        }
+        for r in ring {
+            let (tx, ctx, uid, start, task) = (self.tx.clone(), ctx.clone(), r.uid.clone(), r.start, r.task);
+            reminders::notify(&r, secs, move || {
+                let _ = tx.send(Event::OpenReminder(uid, start, task));
+                ctx.request_repaint();
+            });
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs((next - secs).clamp(1, 900) as u64));
+    }
+
+    /// The events of every calendar that have reminders (but invitations declined), each calendar
+    /// object as its events; read again when the calendars change.
+    fn alarmed_events(&mut self) -> Arc<Vec<Vec<beavermail_carddav::ical::Event>>> {
+        if let Some((version, all)) = &self.alarmed
+            && *version == self.calendar_version
+        {
+            return all.clone();
+        }
+        let own: Vec<String> = self.accounts.iter().map(|v| v.account.address().to_lowercase()).collect();
+        let has_alarm = |ics: &str| ics.as_bytes().windows(12).any(|w| w.eq_ignore_ascii_case(b"BEGIN:VALARM"));
+        let mut all = Vec::new();
+        for calendar in &self.settings.calendars {
+            for stored in self.archive.events(&calendar.url).unwrap_or_default().into_iter().filter(|e| has_alarm(&e.ics)) {
+                let events = beavermail_carddav::ical::parse(&stored.ics).events;
+                if !events.iter().any(|e| e.attendees.iter().any(|a| a.partstat == "DECLINED" && own.contains(&a.email))) {
+                    all.push(events);
+                }
+            }
+        }
+        let all = Arc::new(all);
+        self.alarmed = Some((self.calendar_version, all.clone()));
+        all
+    }
+
+    /// Opens a reminder's event (the occurrence it is for) or task.
+    fn open_reminder(&mut self, uid: &str, start: i64, task: bool) {
+        if !task {
+            return self.show_event(uid, Some(start));
+        }
+        let Some(s) = self.shown_tasks().iter().find(|s| s.task.uid == uid).cloned() else {
+            self.notice = Some(("This task is no longer here".into(), std::time::Instant::now()));
+            return;
+        };
+        (self.section, self.task_filter) = (Section::Tasks, tasks::Filter::List(s.list.clone()));
+        self.task_action(tasks::TaskAction::Open(s.id));
+    }
+
+    /// The panel of the reminders gone off, at the bottom right.
+    fn reminders_panel(&mut self, ctx: &egui::Context, t: &theme::Tokens) {
+        let now = chrono::Utc::now().timestamp();
+        let Some(act) = reminders::panel(ctx, t, &self.settings.reminders, now) else { return };
+        match act {
+            reminders::Act::Open(i) => {
+                let r = self.settings.reminders[i].clone();
+                self.open_reminder(&r.uid, r.start, r.task);
+            }
+            reminders::Act::Snooze(i, seconds) => {
+                self.settings.reminders[i].snoozed = Some(now + seconds);
+                self.reminders_next = self.reminders_next.min(now + seconds);
+            }
+            reminders::Act::Dismiss(i) => {
+                self.settings.reminders.remove(i);
+            }
+            reminders::Act::DismissAll => self.settings.reminders.retain(|r| r.snoozed.is_some_and(|s| s > now)),
+        }
+        self.save_settings();
     }
 
     /// Keeps an event in the calendar that has it already (an update), else in `into` when given and
@@ -6739,8 +6906,49 @@ impl BeaverApp {
         items
     }
 
+    /// The details of the event open, over the view beside it (the view does not move, so a second
+    /// click lands where the first did), as other calendars show them. Closed with its X, Esc or a
+    /// click elsewhere; `clicked_event` when this frame's click opened one. Returns a link to open.
+    fn event_details(&mut self, ctx: &egui::Context, t: &theme::Tokens, clicked_event: bool) -> Option<String> {
+        const WIDTH: f32 = 380.0;
+        let item = self.calendar_open.clone()?;
+        let name = self.settings.calendars.iter().find(|c| c.url == item.calendar).map(|c| c.name.clone()).unwrap_or_default();
+        let can = self.event_can(&item);
+        let (mut close, mut act, mut url) = (false, None, None);
+        let id = egui::Id::new("event_details");
+        let screen = ctx.content_rect().shrink(12.0);
+        let height = ctx.memory(|m| m.area_rect(id)).map_or(320.0, |r| r.height());
+        // Right of the event when there is room, else left of it; with no event drawn, at the right.
+        let pos = match self.calendar_anchor {
+            Some(r) if r.right() + 8.0 + WIDTH <= screen.right() => pos2(r.right() + 8.0, r.top()),
+            Some(r) => pos2((r.left() - 8.0 - WIDTH).max(screen.left()), r.top()),
+            None => pos2(screen.right() - WIDTH, screen.top() + 110.0),
+        };
+        // Clear of the status bar at the bottom.
+        let pos = pos2(pos.x, pos.y.min(screen.bottom() - theme::CONTROL_H - 14.0 - height).max(screen.top()));
+        let shown = egui::Area::new(id).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).inner_margin(egui::Margin::same(20)).show(ui, |ui| {
+                ui.set_width(WIDTH - 40.0);
+                egui::ScrollArea::vertical().max_height(screen.height() - 40.0).min_scrolled_height(screen.height() - 40.0).show(ui, |ui| {
+                    url = calview::details(ui, t, &item, &name, can, &mut close, &mut act);
+                });
+            });
+        });
+        // A click elsewhere closes it, but not one in the dialogs it opens, nor the one that opened it.
+        let elsewhere = ctx.input(|i| i.pointer.any_click() && i.pointer.interact_pos().is_some_and(|p| !shown.response.rect.contains(p)));
+        if close || (elsewhere && !clicked_event && self.event_form.is_none() && self.confirm_event_delete.is_none()) {
+            self.calendar_open = None;
+        }
+        match act {
+            Some(calview::EventAction::Edit) => self.event_form = Some(event_form::EventForm::editing(&item)),
+            Some(calview::EventAction::Delete) => self.confirm_event_delete = Some(item.occurrence.uid.clone()),
+            None => {}
+        }
+        url
+    }
+
     /// The Calendar section, laid out as Mail: the month and the calendars on the left, the view in the
-    /// middle, an event's details on the right.
+    /// middle, an event's details over it, beside the event.
     fn calendar_section(&mut self, ui: &mut egui::Ui, t: &theme::Tokens) {
         self.ensure_local_calendar();
         let today = chrono::Local::now().date_naive();
@@ -6811,26 +7019,6 @@ impl BeaverApp {
                 });
             });
         });
-        let mut url = None;
-        if let Some(item) = self.calendar_open.clone() {
-            let name = self.settings.calendars.iter().find(|c| c.url == item.calendar).map(|c| c.name.clone()).unwrap_or_default();
-            let can = self.event_can(&item);
-            let (mut close, mut act) = (false, None);
-            let frame = egui::Frame::new().fill(t.surface).inner_margin(egui::Margin::same(24));
-            egui::Panel::right("event").frame(frame).default_size(380.0).size_range(320.0..=560.0).show(ui, |ui| {
-                egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-                    url = calview::details(ui, t, &item, &name, can, &mut close, &mut act);
-                });
-            });
-            if close {
-                self.calendar_open = None;
-            }
-            match act {
-                Some(calview::EventAction::Edit) => self.event_form = Some(event_form::EventForm::editing(&item)),
-                Some(calview::EventAction::Delete) => self.confirm_event_delete = Some(item.occurrence.uid.clone()),
-                None => {}
-            }
-        }
         let (from, days) = calview::range(self.calendar_view, self.calendar_day);
         let items = self.calendar_items(from, days);
         let (mut view_action, mut new_event) = (None, false);
@@ -6880,17 +7068,30 @@ impl BeaverApp {
                 calview::View::Agenda => calview::agenda(ui, t, from, days, &items, today),
             };
         });
+        let clicked_event = matches!(view_action, Some(calview::ViewAction::Open(..) | calview::ViewAction::Edit(..)));
         match view_action {
-            Some(calview::ViewAction::Open(at)) => self.calendar_open = items.get(at).cloned(),
+            Some(calview::ViewAction::Open(at, rect)) => (self.calendar_open, self.calendar_anchor) = (items.get(at).cloned(), Some(rect)),
+            Some(calview::ViewAction::Edit(at, rect)) => {
+                (self.calendar_open, self.calendar_anchor) = (items.get(at).cloned(), Some(rect));
+                if let Some(item) = self.calendar_open.clone() {
+                    match self.event_can(&item).0 {
+                        Ok(()) => self.event_form = Some(event_form::EventForm::editing(&item)),
+                        Err(why) => self.notice = Some((why.to_owned(), std::time::Instant::now())),
+                    }
+                }
+            }
             Some(calview::ViewAction::Day(day)) => {
                 (self.calendar_day, self.calendar_view, self.calendar_morning) = (day, calview::View::Week, true);
             }
+            // With an event's details open, a click on an empty time only closes them, as elsewhere.
+            Some(calview::ViewAction::New(_, _)) if self.calendar_open.is_some() => self.calendar_open = None,
             Some(calview::ViewAction::New(day, minutes)) => self.new_event(day, Some(minutes)),
             None => {}
         }
         if new_event {
             self.new_event(self.calendar_day, None);
         }
+        let url = self.event_details(ui.ctx(), t, clicked_event);
         if let Some(a) = action {
             self.calendar_action(a);
         }
@@ -8676,6 +8877,10 @@ impl BeaverApp {
         match event {
             Event::ContactsFile(book, Some((file, text))) => self.read_contacts(book, file, &text),
             Event::ContactsFile(_, None) => {}
+            Event::OpenReminder(uid, start, task) => {
+                self.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                self.open_reminder(&uid, start, task);
+            }
             Event::Subscribed(serial, result) => match result {
                 Ok(()) => self.refresh_folders(serial), // shown as chosen, and saved here once listed
                 Err(e) => self.error = Some(format!("Could not change the folders shown: {e}")),
@@ -11439,6 +11644,7 @@ impl eframe::App for BeaverApp {
         }
         slow.mark("conversations");
         self.send_scheduled(ui.ctx());
+        self.check_reminders(ui.ctx());
         slow.mark("scheduled");
         // The last message kept here went (or was taken back): the view goes with its row.
         if self.local.is_some_and(|l| self.kept(l).is_empty()) {
@@ -11764,6 +11970,7 @@ impl eframe::App for BeaverApp {
         self.assistant_dialog(ui.ctx(), &t);
         self.palette_window(ui.ctx(), &t);
         self.toast(ui.ctx(), &t);
+        self.reminders_panel(ui.ctx(), &t);
         self.block_dialog(ui.ctx(), &t);
         if let Some(code) = security::recovery_dialog(ui.ctx(), &t, &mut self.security) {
             self.save_recovery(code);

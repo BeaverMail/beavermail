@@ -49,6 +49,9 @@ idna = "1"
 unicode-security = "0.1"
 # The free room on a disk before the data folder is moved there (on rustix and windows-sys, already in the tree).
 fs4 = "1"
+# Reminders of events and tasks as the system's notifications (D-Bus on Linux through zbus, already in the
+# tree); 4.19 moves to zbus 6, a second copy next to the keyring's.
+notify-rust = "~4.18"
 
 # Windows draws through Direct3D (wgpu), which a machine without a graphics driver still has in
 # software; its OpenGL is 1.1, too old for the OpenGL renderer the other systems use.
