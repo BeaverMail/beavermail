@@ -104,6 +104,8 @@ pub struct ImapSource {
     /// Messages as (folder, uid) whose flags were changed here and are on their way to the server: a
     /// sync meanwhile leaves them as they are.
     writing: std::sync::Mutex<std::collections::HashSet<(String, u32)>>,
+    /// Folders whose flags were all read again in this run (see [`Self::sync_with`]).
+    checked: std::sync::Mutex<std::collections::HashSet<String>>,
 }
 
 /// What a connection needs: the account's IMAP server and its credentials.
@@ -202,7 +204,7 @@ impl ImapSource {
     /// Creates the source over the shared archive; the connection is opened on first use.
     pub fn new(account: &Account, password: String, store: Arc<Store>, files: Arc<Vault>) -> Self {
         let config = Config { server: account.imap.clone(), user: account.user.clone(), password, offline: Default::default(), uidplus: Default::default(), local: false };
-        Self { config, poll_interval: std::time::Duration::from_secs(180), account: account.key(), address: account.address().to_lowercase(), store, files, state: Mutex::new(State::default()), reader: Mutex::new(State::default()), plain: Default::default(), archive: std::sync::Mutex::new((account.archive.clone(), account.archive_by_year)), hidden: std::sync::Mutex::new(account.hidden_folders.clone()), listed: Default::default(), no_subscriptions: Default::default(), auth_server: std::sync::Mutex::new(None), writing: Default::default() }
+        Self { config, poll_interval: std::time::Duration::from_secs(180), account: account.key(), address: account.address().to_lowercase(), store, files, state: Mutex::new(State::default()), reader: Mutex::new(State::default()), plain: Default::default(), archive: std::sync::Mutex::new((account.archive.clone(), account.archive_by_year)), hidden: std::sync::Mutex::new(account.hidden_folders.clone()), listed: Default::default(), no_subscriptions: Default::default(), auth_server: std::sync::Mutex::new(None), writing: Default::default(), checked: Default::default() }
     }
 
     /// The folders on this computer ([`Account::local`]): a source without a server, over the same archive, whose messages
@@ -1038,6 +1040,12 @@ impl ImapSource {
         // kept when it cannot be reached (the change waits to be sent).
         let flag = target.is_none() && !matches!(op, Op::Erase | Op::Purge);
         let key = (at.folder.clone(), at.uid);
+        // Kept as waiting for the server first: whatever stops the change on its way (the app closed,
+        // the connection lost), the next sync of the folder sends it again.
+        let waiting = flag_of(&op);
+        if let Some((name, on)) = &waiting {
+            self.store.add_pending(&self.account, &at.folder, at.uid, name, *on)?;
+        }
         if flag {
             self.set_flag(id, &op, true)?;
             self.writing.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(key.clone());
@@ -1047,6 +1055,9 @@ impl ImapSource {
             self.writing.lock().unwrap_or_else(std::sync::PoisonError::into_inner).remove(&key);
             if result.as_ref().is_err_and(|e| !matches!(e, MailError::Offline(_))) {
                 let _ = self.set_flag(id, &op, false);
+            }
+            if let Some((name, on)) = waiting.filter(|_| !matches!(result, Err(MailError::Offline(_)))) {
+                self.store.drop_pending(&self.account, &at.folder, at.uid, &name, on)?;
             }
             return result;
         }
@@ -1103,25 +1114,10 @@ impl ImapSource {
         let result = async {
             let selected = session.select(&at.folder).await?;
             let uid = at.uid.to_string();
+            if let Some((flag, on)) = flag_of(op) {
+                return store_flag(session, &selected.permanent_flags, &uid, &flag, on).await;
+            }
             match (op, target) {
-                (Op::Seen(seen), _) => {
-                    let query = if *seen { "+FLAGS.SILENT (\\Seen)" } else { "-FLAGS.SILENT (\\Seen)" };
-                    session.uid_store(&uid, query).await?.try_collect::<Vec<_>>().await?;
-                }
-                (Op::Starred(on), _) => {
-                    let query = if *on { "+FLAGS.SILENT (\\Flagged)" } else { "-FLAGS.SILENT (\\Flagged)" };
-                    session.uid_store(&uid, query).await?.try_collect::<Vec<_>>().await?;
-                }
-                // A server that takes no keywords of its own keeps no pin: it stays on this computer.
-                (Op::Pinned(on), _) if takes_keywords(&selected.permanent_flags) => {
-                    let query = format!("{}FLAGS.SILENT ({PINNED})", if *on { "+" } else { "-" });
-                    session.uid_store(&uid, query).await?.try_collect::<Vec<_>>().await?;
-                }
-                // A label too stays on this computer where the server takes no keywords of its own.
-                (Op::Label(keyword, on), _) if takes_keywords(&selected.permanent_flags) => {
-                    let query = format!("{}FLAGS.SILENT ({keyword})", if *on { "+" } else { "-" });
-                    session.uid_store(&uid, query).await?.try_collect::<Vec<_>>().await?;
-                }
                 (_, Some(dest)) => {
                     let mut moved = session.uid_mv(&uid, &dest).await;
                     if moved.as_ref().is_err_and(try_create) {
@@ -1258,9 +1254,21 @@ impl ImapSource {
     async fn sync_with(&self, session: &mut Session<Stream>, folder: &str, qresync: bool) -> Result<SyncReport, SyncError> {
         let (account, store) = (self.account.as_str(), &*self.store);
         let structure = self.structured(folder);
+        let mut cached = store.folder_state(account, folder)?;
+        // Changes made here the server never confirmed go first, so the flags read below include them.
+        let pending = store.pending_flags(account, folder)?;
+        if !pending.is_empty() {
+            let selected = session.select(folder).await?;
+            // Another UIDVALIDITY: those UIDs are other messages now, and the reset below forgets them.
+            if selected.uid_validity.is_some() && selected.uid_validity == cached.uidvalidity {
+                for (uid, flag, on) in &pending {
+                    store_flag(session, &selected.permanent_flags, &uid.to_string(), flag, *on).await?;
+                    store.drop_pending(account, folder, *uid, flag, *on)?;
+                }
+            }
+        }
         let selected = session.examine(folder).await?;
         let validity = selected.uid_validity.unwrap_or(0);
-        let mut cached = store.folder_state(account, folder)?;
         if cached.uidvalidity != Some(validity) {
             store.reset_folder(account, folder, validity)?;
             self.files.remove_dir(&folder_path(account, folder))?;
@@ -1353,7 +1361,11 @@ impl ImapSource {
         // Flags and deletions: nothing to ask when nothing changed; only what changed when only flags
         // did (anywhere in the folder); with QRESYNC, what changed and what was expunged, whatever came
         // or went; else those of the newest cached messages.
+        // Once a run every flag is read again, whatever the server says changed: what differs here
+        // without a change waiting to be sent (one lost before there was a record of it) is mended.
+        let checked = self.checked.lock().unwrap_or_else(std::sync::PoisonError::into_inner).contains(folder);
         let reconcile = match (changed_since, cached.seen.filter(|_| qresync)) {
+            _ if !checked => store.uid_range(account, folder)?.map(|(lo, _, _)| (lo, format!("UID FETCH {lo}:* (UID FLAGS)"), true)),
             _ if untouched => None,
             (Some(modseq), _) => Some((1, format!("UID FETCH 1:* (UID FLAGS) (CHANGEDSINCE {modseq})"), false)),
             (None, Some(before)) => Some((1, format!("UID FETCH 1:* (UID FLAGS) (CHANGEDSINCE {} VANISHED)", before.modseq), false)),
@@ -1408,6 +1420,7 @@ impl ImapSource {
             store.remove_uids(account, folder, &gone)?;
             store.set_flags_by_uid(account, folder, &changed)?;
         }
+        self.checked.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(folder.to_owned());
 
         // One more chunk of older history.
         let mut floor = cached.floor_uid.unwrap_or(1);
@@ -1673,6 +1686,28 @@ fn unsubscribe_links(value: &str) -> Vec<String> {
 const PINNED: &str = "$Pinned";
 
 /// The mailbox lets clients set keywords of their own (`\*` in its permanent flags) or knows the pin.
+/// The IMAP flag an [`Op`] sets or clears, and which: `None` for one that moves or deletes.
+fn flag_of(op: &Op) -> Option<(String, bool)> {
+    match op {
+        Op::Seen(on) => Some(("\\Seen".to_owned(), *on)),
+        Op::Starred(on) => Some(("\\Flagged".to_owned(), *on)),
+        Op::Pinned(on) => Some((PINNED.to_owned(), *on)),
+        Op::Label(keyword, on) => Some((keyword.clone(), *on)),
+        _ => None,
+    }
+}
+
+/// Sets or clears `flag` of message `uid` in the selected folder. A keyword (a pin, a label) stays on
+/// this computer where the server takes none of its own.
+async fn store_flag(session: &mut Session<Stream>, permanent: &[Flag<'_>], uid: &str, flag: &str, on: bool) -> Result<(), async_imap::error::Error> {
+    if !flag.starts_with('\\') && !takes_keywords(permanent) {
+        return Ok(());
+    }
+    let query = format!("{}FLAGS.SILENT ({flag})", if on { "+" } else { "-" });
+    session.uid_store(uid, query).await?.try_collect::<Vec<_>>().await?;
+    Ok(())
+}
+
 fn takes_keywords(permanent: &[Flag<'_>]) -> bool {
     permanent.iter().any(|f| matches!(f, Flag::MayCreate) || matches!(f, Flag::Custom(k) if k == PINNED))
 }

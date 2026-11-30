@@ -943,6 +943,21 @@ fn migrate(conn: &Connection) -> Result<(), MailError> {
             )
             .map_err(db)?;
         }
+        // Version 28: flag changes made here and not yet confirmed by the server, sent again until it does.
+        if version < 28 {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS pending_flags (
+                     account TEXT NOT NULL,
+                     folder TEXT NOT NULL,
+                     uid INTEGER NOT NULL,
+                     flag TEXT NOT NULL,
+                     set_on INTEGER NOT NULL,
+                     PRIMARY KEY (account, folder, uid, flag)
+                 );
+                 PRAGMA user_version = 28;",
+            )
+            .map_err(db)?;
+        }
     Ok(())
 }
 
@@ -1130,6 +1145,7 @@ impl Store {
         let tx = conn.transaction().map_err(db)?;
         tx.execute("DELETE FROM messages WHERE account = ?1", [account]).map_err(db)?;
         tx.execute("DELETE FROM folders WHERE account = ?1", [account]).map_err(db)?;
+        tx.execute("DELETE FROM pending_flags WHERE account = ?1", [account]).map_err(db)?;
         tx.execute("DELETE FROM examples WHERE account = ?1", [account]).map_err(db)?;
         tx.execute("DELETE FROM contact_accounts WHERE account = ?1", [account]).map_err(db)?;
         tx.execute("DELETE FROM contacts_learned WHERE account = ?1", [account]).map_err(db)?;
@@ -1195,6 +1211,7 @@ impl Store {
         for (old, new) in &moved {
             tx.execute("UPDATE folders SET name = ?3 WHERE account = ?1 AND name = ?2", params![account, old, new]).map_err(db)?;
             tx.execute("UPDATE messages SET folder = ?3 WHERE account = ?1 AND folder = ?2", params![account, old, new]).map_err(db)?;
+            tx.execute("UPDATE pending_flags SET folder = ?3 WHERE account = ?1 AND folder = ?2", params![account, old, new]).map_err(db)?;
         }
         tx.commit().map_err(db)?;
         Ok(moved)
@@ -1206,6 +1223,7 @@ impl Store {
         let tx = conn.transaction().map_err(db)?;
         tx.execute("DELETE FROM messages WHERE account = ?1 AND folder = ?2", params![account, folder]).map_err(db)?;
         tx.execute("DELETE FROM folders WHERE account = ?1 AND name = ?2", params![account, folder]).map_err(db)?;
+        tx.execute("DELETE FROM pending_flags WHERE account = ?1 AND folder = ?2", params![account, folder]).map_err(db)?;
         tx.commit().map_err(db)
     }
 
@@ -1238,6 +1256,7 @@ impl Store {
         let mut conn = self.conn();
         let tx = conn.transaction().map_err(db)?;
         tx.execute("DELETE FROM messages WHERE account = ?1 AND folder = ?2", params![account, folder]).map_err(db)?;
+        tx.execute("DELETE FROM pending_flags WHERE account = ?1 AND folder = ?2", params![account, folder]).map_err(db)?;
         tx.execute(
             "UPDATE folders SET uidvalidity = ?3, floor_uid = NULL, modseq = NULL, uid_next = NULL, server_exists = NULL WHERE account = ?1 AND name = ?2",
             params![account, folder, i64::from(uidvalidity)],
@@ -1339,6 +1358,32 @@ impl Store {
             .map_err(db)?;
         }
         tx.commit().map_err(db)
+    }
+
+    /// Remembers a flag change made here (`flag` set or cleared) until the server confirms it; a later
+    /// change of the same flag takes its place.
+    pub fn add_pending(&self, account: &str, folder: &str, uid: u32, flag: &str, on: bool) -> Result<(), MailError> {
+        self.conn()
+            .execute("INSERT OR REPLACE INTO pending_flags (account, folder, uid, flag, set_on) VALUES (?1, ?2, ?3, ?4, ?5)", params![account, folder, i64::from(uid), flag, on])
+            .map(|_| ())
+            .map_err(db)
+    }
+
+    /// The server has the change (or it is given up): it is no longer sent. Only that change: one made
+    /// since, the other way, still waits.
+    pub fn drop_pending(&self, account: &str, folder: &str, uid: u32, flag: &str, on: bool) -> Result<(), MailError> {
+        self.conn()
+            .execute("DELETE FROM pending_flags WHERE account = ?1 AND folder = ?2 AND uid = ?3 AND flag = ?4 AND set_on = ?5", params![account, folder, i64::from(uid), flag, on])
+            .map(|_| ())
+            .map_err(db)
+    }
+
+    /// The flag changes of `folder` the server has not confirmed: (UID, flag, set).
+    pub fn pending_flags(&self, account: &str, folder: &str) -> Result<Vec<(u32, String, bool)>, MailError> {
+        let conn = self.read();
+        let mut stmt = conn.prepare("SELECT uid, flag, set_on FROM pending_flags WHERE account = ?1 AND folder = ?2 ORDER BY uid").map_err(db)?;
+        let rows = stmt.query_map(params![account, folder], |r| Ok((r.get::<_, i64>(0)? as u32, r.get(1)?, r.get(2)?))).map_err(db)?;
+        rows.collect::<Result<_, _>>().map_err(db)
     }
 
     pub fn remove_uids(&self, account: &str, folder: &str, uids: &[u32]) -> Result<(), MailError> {
@@ -2304,6 +2349,22 @@ mod tests {
         store.reset_folder("me", "INBOX", 7).unwrap();
         assert!(store.messages("me", "INBOX").unwrap().is_empty());
         assert_eq!(store.folder_state("me", "INBOX").unwrap(), FolderState { uidvalidity: Some(7), floor_uid: None, seen: None });
+    }
+
+    #[test]
+    fn a_flag_change_waits_for_the_server_until_it_confirms_or_the_folder_resets() {
+        let store = store();
+        store.add_headers("me", "INBOX", &[header(1, "a", 1, true)]).unwrap();
+        store.add_pending("me", "INBOX", 1, "\\Seen", true).unwrap();
+        store.add_pending("me", "INBOX", 1, "\\Seen", false).unwrap();
+        assert_eq!(store.pending_flags("me", "INBOX").unwrap(), [(1, "\\Seen".to_owned(), false)], "the later change takes the place of the earlier");
+        store.drop_pending("me", "INBOX", 1, "\\Seen", true).unwrap();
+        assert_eq!(store.pending_flags("me", "INBOX").unwrap().len(), 1, "the change made since still waits");
+        store.drop_pending("me", "INBOX", 1, "\\Seen", false).unwrap();
+        assert!(store.pending_flags("me", "INBOX").unwrap().is_empty());
+        store.add_pending("me", "INBOX", 1, "\\Flagged", true).unwrap();
+        store.reset_folder("me", "INBOX", 7).unwrap();
+        assert!(store.pending_flags("me", "INBOX").unwrap().is_empty(), "UIDs of another UIDVALIDITY mean other messages");
     }
 
     #[test]
