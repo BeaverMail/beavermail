@@ -77,6 +77,32 @@ pub(crate) fn leaving(pending: Option<&Pending>, in_flight: &[(u64, usize, Messa
     pending.iter().flat_map(|p| p.items.iter().map(|(_, _, _, m, _)| m.id)).chain(changes).collect()
 }
 
+/// The server's counts with what it does not know yet: each move not confirmed, as (the folder it
+/// leaves, the one it goes to, whether the message is unread), takes it out of one and into the
+/// other; a folder being emptied is empty.
+pub(crate) fn with_unconfirmed(mailboxes: &mut [beavermail_core::Mailbox], moves: impl IntoIterator<Item = (Option<String>, Option<String>, bool)>, emptying: impl Fn(&str) -> bool) {
+    let mut changes: std::collections::HashMap<String, (i32, i32)> = std::collections::HashMap::new();
+    for (from, to, unread) in moves {
+        let unread = i32::from(unread);
+        if let Some(from) = from {
+            let change = changes.entry(from).or_default();
+            *change = (change.0 - unread, change.1 - 1);
+        }
+        if let Some(to) = to {
+            let change = changes.entry(to).or_default();
+            *change = (change.0 + unread, change.1 + 1);
+        }
+    }
+    for mailbox in mailboxes {
+        if emptying(&mailbox.name) {
+            (mailbox.unread, mailbox.total) = (0, 0);
+        } else if let Some((unread, total)) = changes.get(&mailbox.name) {
+            mailbox.unread = mailbox.unread.saturating_add_signed(*unread);
+            mailbox.total = mailbox.total.saturating_add_signed(*total);
+        }
+    }
+}
+
 /// Runs `action` on message `id` on the server.
 pub(crate) async fn perform(source: Arc<ImapSource>, id: MessageId, action: Action) -> Result<(), MailError> {
     match action {
@@ -99,6 +125,16 @@ pub(crate) async fn perform(source: Arc<ImapSource>, id: MessageId, action: Acti
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_servers_counts_take_in_moves_it_has_not_made_yet_and_folders_being_emptied() {
+        let folder = |name: &str, unread, total| beavermail_core::Mailbox { name: name.into(), unread, role: Role::Other, total, stored: 0, delimiter: None };
+        let mut counts = [folder("INBOX", 3, 10), folder("Trash", 0, 4), folder("Spam", 2, 2)];
+        let moves = [(Some("INBOX".to_owned()), Some("Trash".to_owned()), true), (Some("INBOX".to_owned()), Some("Trash".to_owned()), false), (Some("INBOX".to_owned()), None, true)];
+        with_unconfirmed(&mut counts, moves, |name| name == "Spam");
+        let got: Vec<(u32, u32)> = counts.iter().map(|m| (m.unread, m.total)).collect();
+        assert_eq!(got, [(1, 7), (1, 6), (0, 0)]);
+    }
 
     #[test]
     fn a_message_on_its_way_out_is_not_listed_again_and_a_flag_change_is() {

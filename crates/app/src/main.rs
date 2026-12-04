@@ -694,6 +694,17 @@ impl AccountView {
     }
 }
 
+/// A message moved here, until the folder it goes to has it in the archive.
+struct Moved {
+    serial: u64,
+    /// As it was listed, shown in the folder it goes to meanwhile.
+    summary: MessageSummary,
+    /// The folder it goes to; `None` when it is deleted for good.
+    to: Option<String>,
+    /// The server made the move: it waits only for that folder to be read again.
+    confirmed: bool,
+}
+
 struct AccountView {
     /// Never reused within a run, unlike a position in the list.
     serial: u64,
@@ -715,6 +726,9 @@ struct AccountView {
     retry_wait: std::time::Duration,
     /// The account's space on the server, as the last sync of the Inbox said; `None` without limits.
     quota: Option<Quota>,
+    /// How many messages each folder held when the server last said: one whose count changes since
+    /// is brought up to date in the background.
+    server_totals: std::collections::HashMap<String, u32>,
 }
 
 impl AccountView {
@@ -1646,6 +1660,11 @@ struct BeaverApp {
     offline_changes: Vec<(u64, usize, MessageId, Action)>,
     /// Changes sent to the server and not answered yet, as in `offline_changes`; closing waits for them.
     in_flight: Vec<(u64, usize, MessageId, Action)>,
+    /// Messages moved here and not in the archive of the folder they go to yet: listed there meanwhile,
+    /// and counted (see [`Self::with_unconfirmed`]).
+    moved: std::collections::HashMap<MessageId, Moved>,
+    /// Folders being emptied, as (account, name): empty here whatever the server still counts.
+    emptying: std::collections::HashSet<(u64, String)>,
     /// Each account's changes confirmed so far, so only the last of a run asks for the counts.
     confirmed: std::collections::HashMap<u64, u64>,
     /// The window was closed with changes in flight: it closes once they are answered.
@@ -1920,6 +1939,8 @@ impl BeaverApp {
             local: None,
             offline_changes: Vec::new(),
             in_flight: Vec::new(),
+            moved: std::collections::HashMap::new(),
+            emptying: std::collections::HashSet::new(),
             confirmed: std::collections::HashMap::new(),
             closing: false,
             work_offline: false,
@@ -2112,7 +2133,7 @@ impl BeaverApp {
         }
         let progress = Arc::new(Progress::default());
         progress.paused.store(self.downloads_paused, std::sync::atomic::Ordering::Relaxed);
-        let view = AccountView { serial, account, source, sender, mailboxes: Vec::new(), error, offline: None, progress, watch_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)), watching: false, retrying: false, retry_wait: RETRY_FIRST, quota: None };
+        let view = AccountView { serial, account, source, sender, mailboxes: Vec::new(), error, offline: None, progress, watch_stop: Arc::new(std::sync::atomic::AtomicBool::new(false)), watching: false, retrying: false, retry_wait: RETRY_FIRST, quota: None, server_totals: std::collections::HashMap::new() };
         match position {
             Some(at) => self.accounts.insert(at.min(self.accounts.len()), view),
             None => self.accounts.push(view),
@@ -2131,7 +2152,7 @@ impl BeaverApp {
     /// The folders on this computer, as an account without a server or a sender.
     fn local_view(&self) -> AccountView {
         let source = Arc::new(ImapSource::local(self.archive.clone(), self.vault.clone()));
-        AccountView { serial: LOCAL_SERIAL, account: Account::local(), source: Some(source), sender: None, mailboxes: Vec::new(), error: None, offline: None, progress: Arc::default(), watch_stop: Arc::default(), watching: false, retrying: false, retry_wait: RETRY_FIRST, quota: None }
+        AccountView { serial: LOCAL_SERIAL, account: Account::local(), source: Some(source), sender: None, mailboxes: Vec::new(), error: None, offline: None, progress: Arc::default(), watch_stop: Arc::default(), watching: false, retrying: false, retry_wait: RETRY_FIRST, quota: None, server_totals: std::collections::HashMap::new() }
     }
 
     fn select_mailbox(&mut self, serial: u64, index: usize) {
@@ -2910,11 +2931,32 @@ impl BeaverApp {
         let Some(serial) = self.serial_of(id) else { return };
         let index = self.shown().into_iter().find(|(s, _)| *s == serial).map_or(usize::MAX, |(_, i)| i);
         let Some(source) = self.view(serial).and_then(|v| v.source.clone()) else { return };
+        // One shown in the folder it is moving to, before the server has it there.
+        if let Some(moving) = self.moved.get(&id) {
+            if moving.confirmed || self.in_flight.iter().any(|c| c.2 == id) {
+                // Opening it reads it: the server's copy where it went comes with its own state.
+                if !matches!(action, Action::Unread(_)) {
+                    self.notice = Some((format!("“{}” is still on its way: try again in a moment", moving.summary.subject), std::time::Instant::now()));
+                }
+                return;
+            }
+            if action.removes() {
+                self.redirect(serial, id, action);
+                return;
+            }
+        }
         let pos = self.messages.iter().position(|m| m.id == id);
-        let summary = self.summary_of(id);
-        let (known, was_unread) = (summary.is_some(), summary.is_some_and(|m| m.unread));
-        // The folder it is in, shown or not (a search result, a tab).
-        let home = self.archive.locate(id).ok().flatten().and_then(|at| self.view(serial)?.mailboxes.iter().position(|m| m.name == at.folder)).unwrap_or(index);
+        let summary = self.summary_of(id).cloned();
+        let (known, was_unread) = (summary.is_some(), summary.as_ref().is_some_and(|m| m.unread));
+        // The folder it is in, shown or not (a search result, a tab): for one moving, where it goes.
+        let folder = match self.moved.get(&id) {
+            Some(moving) => moving.to.clone(),
+            None => self.archive.locate(id).ok().flatten().map(|at| at.folder),
+        };
+        let home = folder.and_then(|f| self.view(serial)?.mailboxes.iter().position(|m| m.name == f)).unwrap_or(index);
+        if let (Some(moving), Action::Unread(unread)) = (self.moved.get_mut(&id), &action) {
+            moving.summary.unread = *unread;
+        }
         // Archive, Move to Trash and to another folder of a listed message wait, so Undo can put it back.
         let undoable = matches!(action, Action::Archive | Action::Trash | Action::Move(_)) && self.role_of(id) != Role::Trash;
         let kept = pos.filter(|_| undoable).map(|p| (p, self.messages[p].clone()));
@@ -2941,6 +2983,14 @@ impl BeaverApp {
             if known && action.removes() {
                 mailbox.total = mailbox.total.saturating_sub(1);
             }
+        }
+        // And into the folder it goes to, at once too, listed there until the archive has it.
+        if action.removes()
+            && let Some(summary) = summary
+        {
+            let to = self.destination(serial, id, &action);
+            self.shift(serial, to.as_deref(), 1, was_unread);
+            self.moved.insert(id, Moved { serial, summary, to, confirmed: false });
         }
         if let Action::Unread(unread) = action {
             self.tabs.iter_mut().filter(|t| t.message.id == id).for_each(|t| t.message.unread = unread);
@@ -3096,10 +3146,14 @@ impl BeaverApp {
     fn undo(&mut self) {
         let Some(pending) = self.pending.take() else { return };
         let first = pending.items.first().map(|(_, _, _, m, _)| m.id);
-        for (serial, index, _, message, pos) in pending.items.into_iter().rev() {
+        for (serial, index, action, message, pos) in pending.items.into_iter().rev() {
             if let Some(mailbox) = self.view_mut(serial).and_then(|v| v.mailboxes.get_mut(index)) {
                 mailbox.unread += u32::from(message.unread);
                 mailbox.total += 1;
+            }
+            if self.moved.remove(&message.id).is_some() {
+                let to = self.destination(serial, message.id, &action);
+                self.shift(serial, to.as_deref(), -1, message.unread);
             }
             let at = pos.min(self.messages.len());
             self.messages.insert(at, message);
@@ -3107,6 +3161,102 @@ impl BeaverApp {
         if let Some(id) = first {
             self.move_to(id);
         }
+    }
+
+    /// The folder `action` takes message `id` of account `serial` to, as the server will; `None` when
+    /// it does not move it.
+    fn destination(&self, serial: u64, id: MessageId, action: &Action) -> Option<String> {
+        let view = self.view(serial)?;
+        let role = |role: Role| view.mailboxes.iter().find(|m| m.role == role).map(|m| m.name.clone());
+        match action {
+            Action::Trash => role(Role::Trash),
+            Action::Spam => role(Role::Junk),
+            Action::NotSpam => role(Role::Inbox),
+            Action::Move(folder) => Some(folder.clone()),
+            Action::Archive => {
+                let base = if view.account.archive.is_empty() { role(Role::Archive)? } else { view.account.archive.clone() };
+                let year = if view.account.archive_by_year { self.archive.year_of(id).ok() } else { None };
+                Some(match (year, view.delimiter()) {
+                    (Some(year), Some(delimiter)) => format!("{base}{delimiter}{year}"),
+                    _ => base,
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Adds `by` messages to folder `folder` of account `serial`, unread ones to its unread count too.
+    fn shift(&mut self, serial: u64, folder: Option<&str>, by: i32, unread: bool) {
+        if let Some(folder) = folder
+            && let Some(mailbox) = self.view_mut(serial).and_then(|v| v.mailboxes.iter_mut().find(|m| m.name == folder))
+        {
+            mailbox.total = mailbox.total.saturating_add_signed(by);
+            if unread {
+                mailbox.unread = mailbox.unread.saturating_add_signed(by);
+            }
+        }
+    }
+
+    /// `action` takes message `id` somewhere else while it is still moving, listed in the folder it
+    /// goes to: the move not sent yet (waiting for Undo or a connection) goes there instead, or is
+    /// dropped when that is where the message is. Deleting it for good from Trash deletes it from
+    /// where it is, where the server can (see [`ImapSource::purges`]).
+    fn redirect(&mut self, serial: u64, id: MessageId, action: Action) {
+        let Some((to, unread, subject)) = self.moved.get(&id).map(|m| (m.to.clone(), m.summary.unread, m.summary.subject.clone())) else { return };
+        let action = match action {
+            Action::Erase | Action::Purge if !self.view(serial).and_then(|v| v.source.as_ref()).is_some_and(|s| s.purges()) => {
+                self.notice = Some((format!("“{subject}” is still on its way to Trash: try again in a moment"), std::time::Instant::now()));
+                return;
+            }
+            Action::Erase => Action::Purge,
+            other => other,
+        };
+        let waiting = self.pending.as_ref().and_then(|p| p.items.iter().position(|i| i.3.id == id));
+        let offline = self.offline_changes.iter().position(|c| c.2 == id && c.3.removes());
+        let next = self.destination(serial, id, &action);
+        let here = self.archive.locate(id).ok().flatten().map(|at| at.folder);
+        self.shift(serial, to.as_deref(), -1, unread);
+        let back = next.is_some() && next == here;
+        if back {
+            self.shift(serial, here.as_deref(), 1, unread);
+            self.moved.remove(&id);
+        } else {
+            self.shift(serial, next.as_deref(), 1, unread);
+            if let Some(moving) = self.moved.get_mut(&id) {
+                moving.to = next;
+            }
+        }
+        match (waiting, offline) {
+            (Some(at), _) => {
+                let items = &mut self.pending.as_mut().expect("found in it").items;
+                if back { drop(items.remove(at)) } else { items[at].2 = action }
+                if items.is_empty() {
+                    self.pending = None;
+                }
+            }
+            (None, Some(at)) => {
+                if back { drop(self.offline_changes.remove(at)) } else { self.offline_changes[at].3 = action }
+                self.save_offline();
+            }
+            (None, None) => {}
+        }
+        // It leaves the folder it was going to, shown now.
+        self.messages.retain(|m| m.id != id);
+        self.tabs.retain(|t| t.message.id != id);
+        if self.message == Some(id) {
+            (self.message, self.body, self.in_tab) = (None, None, false);
+        }
+    }
+
+    /// The folders being emptied and what moves not confirmed by the server change, for account
+    /// `serial`'s counts: see [`actions::with_unconfirmed`].
+    fn with_unconfirmed(&self, serial: u64, mailboxes: &mut [Mailbox]) {
+        let waiting = self.pending.iter().flat_map(|p| &p.items).map(|(s, _, action, m, _)| (*s, m.id, action));
+        let sent = self.in_flight.iter().chain(&self.offline_changes).map(|(s, _, id, action)| (*s, *id, action));
+        let moves = waiting.chain(sent).filter(|(s, _, action)| *s == serial && action.removes()).map(|(_, id, action)| {
+            (self.archive.locate(id).ok().flatten().map(|at| at.folder), self.destination(serial, id, action), self.moved.get(&id).is_some_and(|m| m.summary.unread))
+        });
+        actions::with_unconfirmed(mailboxes, moves, |name| self.emptying.contains(&(serial, name.to_owned())));
     }
 
     /// "1,240 messages · 3 unread · 980 stored offline" for the folder being shown.
@@ -8874,6 +9024,44 @@ impl BeaverApp {
         {
             self.in_flight.remove(at);
         }
+        // A move made: the message stays listed where it went until that folder is read again, now. One
+        // refused is back where it was.
+        match &event {
+            Event::Done(serial, _, Some((id, action)), Ok(())) if action.removes() => {
+                let to = self.moved.get_mut(id).map(|m| {
+                    m.confirmed = true;
+                    m.to.clone()
+                });
+                let folder = to.flatten().and_then(|to| {
+                    let view = self.view(*serial)?;
+                    Some((view.source.clone()?, view.mailboxes.iter().position(|m| m.name == to)?, to))
+                });
+                match folder {
+                    Some((source, index, to)) => self.start_sync(*serial, index, source, to),
+                    // Deleted for good, or into a folder not listed yet: nowhere to show it.
+                    None => drop(self.moved.remove(id)),
+                }
+            }
+            Event::Done(serial, _, Some((id, _)), Err(e)) if !matches!(e, MailError::Offline(_)) => {
+                if let Some(moving) = self.moved.remove(id) {
+                    let here = self.archive.locate(*id).ok().flatten().map(|at| at.folder);
+                    self.shift(*serial, moving.to.as_deref(), -1, moving.summary.unread);
+                    self.shift(*serial, here.as_deref(), 1, moving.summary.unread);
+                }
+            }
+            // The folder they went to has them in the archive now.
+            Event::Synced(serial, index, Ok(_)) => {
+                let name = self.view(*serial).and_then(|v| v.mailboxes.get(*index)).map(|m| m.name.clone());
+                self.moved.retain(|_, m| !(m.confirmed && m.serial == *serial && m.to.is_some() && m.to == name));
+            }
+            _ => {}
+        }
+        // A folder emptied (or not): the server's counts say again.
+        if let Event::Done(serial, index, None, _) = &event
+            && let Some(name) = self.view(*serial).and_then(|v| v.mailboxes.get(*index)).map(|m| m.name.clone())
+        {
+            self.emptying.remove(&(*serial, name));
+        }
         match event {
             Event::ContactsFile(book, Some((file, text))) => self.read_contacts(book, file, &text),
             Event::ContactsFile(_, None) => {}
@@ -8901,6 +9089,22 @@ impl BeaverApp {
                 if fresh && result.is_ok() {
                     self.keep_hidden_folders(serial);
                 }
+                // Folders whose count changed on the server since it last said: brought up to date in the
+                // background, so their list is ready when opened. The Inbox has its own watch.
+                let mut result = result;
+                let mut changed = Vec::new();
+                if let (Ok(mailboxes), Some(view)) = (result.as_mut(), self.accounts.iter_mut().find(|v| v.serial == serial)) {
+                    if fresh {
+                        changed = mailboxes.iter().filter(|m| m.role != Role::Inbox && view.server_totals.get(&m.name).is_some_and(|t| *t != m.total)).map(|m| m.name.clone()).collect();
+                    }
+                    // The archive keeps the server's count of each folder from the last time it answered.
+                    if fresh || view.server_totals.is_empty() {
+                        view.server_totals = mailboxes.iter().map(|m| (m.name.clone(), m.total)).collect();
+                    }
+                }
+                if fresh && let Ok(mailboxes) = result.as_mut() {
+                    self.with_unconfirmed(serial, mailboxes);
+                }
                 let Some(view) = self.accounts.iter_mut().find(|v| v.serial == serial) else { return };
                 if !fresh && !view.mailboxes.is_empty() {
                     // The archive only has fresher counts of what is stored; the server's unread counts stay.
@@ -8919,14 +9123,6 @@ impl BeaverApp {
                 match result {
                     Ok(mut mailboxes) => {
                         download = fresh;
-                        // Mail waiting for Undo is still in the folder on the server, and already off the counts here.
-                        for (_, index, _, message, _) in self.pending.iter().flat_map(|p| &p.items).filter(|i| fresh && i.0 == serial) {
-                            let name = view.mailboxes.get(*index).map(|f| f.name.as_str());
-                            if let Some(folder) = mailboxes.iter_mut().find(|m| Some(m.name.as_str()) == name) {
-                                folder.unread = folder.unread.saturating_sub(u32::from(message.unread));
-                                folder.total = folder.total.saturating_sub(1);
-                            }
-                        }
                         // New mail since the last time the server was asked (not the first answer).
                         let unread_now = mailboxes.iter().find(|m| m.role == Role::Inbox).map(|m| m.unread);
                         if fresh && let (Some(before), Some(now)) = (unread_before, unread_now) && now > before && !view.mailboxes.is_empty() {
@@ -8972,6 +9168,13 @@ impl BeaverApp {
                     self.start_watch(serial);
                     self.send_outbox(serial);
                     self.check_saved_drafts(serial);
+                }
+                for name in changed {
+                    if let Some(view) = self.view(serial)
+                        && let (Some(source), Some(index)) = (view.source.clone(), view.mailboxes.iter().position(|m| m.name == name))
+                    {
+                        self.start_sync(serial, index, source, name);
+                    }
                 }
             }
             Event::Retried(serial, result) => {
@@ -9122,6 +9325,14 @@ impl BeaverApp {
                     self.origin.extend(messages.iter().map(|m| (m.id, serial)));
                     let waiting = actions::leaving(self.pending.as_ref(), &self.in_flight, &self.offline_changes);
                     self.messages.extend(messages.into_iter().filter(|m| !waiting.contains(&m.id)));
+                    // And those moved here that the archive of this folder does not have yet.
+                    let folder = self.view(serial).and_then(|v| v.mailboxes.get(index)).map(|m| m.name.clone());
+                    let arriving: Vec<MessageSummary> = self.moved.iter().filter(|(id, m)| m.serial == serial && m.to.is_some() && m.to == folder && !self.messages.iter().any(|x| x.id == **id)).map(|(_, m)| m.summary.clone()).collect();
+                    for message in arriving {
+                        self.origin.insert(message.id, serial);
+                        let at = self.messages.iter().position(|m| m.timestamp < message.timestamp).unwrap_or(self.messages.len());
+                        self.messages.insert(at, message);
+                    }
                     if self.unified {
                         self.messages.sort_by_key(|m| std::cmp::Reverse(m.timestamp));
                     }
@@ -9665,6 +9876,7 @@ impl BeaverApp {
             mailbox.total = 0;
             mailbox.unread = 0;
         }
+        self.emptying.insert((serial, folder));
         self.spawn(async move { Event::Done(serial, index, None, source.empty(role).await.map(drop)) });
     }
 
