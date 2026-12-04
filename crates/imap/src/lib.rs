@@ -34,6 +34,38 @@ trait Conn: AsyncRead + AsyncWrite + Unpin + Send + fmt::Debug {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send + fmt::Debug> Conn for T {}
 type Stream = Box<dyn Conn>;
 
+/// A connection whose end, the server closing it, is an error. The library takes it for the end of
+/// the answer being read: a FETCH, SEARCH, SELECT or STORE cut short (after a BYE, say) would read as
+/// a complete one, and the empty folder a cut SELECT describes would empty the one here.
+#[derive(Debug)]
+struct Closing<T>(T);
+
+impl<T: AsyncRead + Unpin> AsyncRead for Closing<T> {
+    fn poll_read(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, buf: &mut tokio::io::ReadBuf<'_>) -> std::task::Poll<std::io::Result<()>> {
+        let before = buf.filled().len();
+        match std::pin::Pin::new(&mut self.0).poll_read(cx, buf) {
+            std::task::Poll::Ready(Ok(())) if buf.filled().len() == before && buf.remaining() > 0 => {
+                std::task::Poll::Ready(Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "the server closed the connection")))
+            }
+            other => other,
+        }
+    }
+}
+
+impl<T: AsyncWrite + Unpin> AsyncWrite for Closing<T> {
+    fn poll_write(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>, data: &[u8]) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.0).poll_write(cx, data)
+    }
+
+    fn poll_flush(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.0).poll_shutdown(cx)
+    }
+}
+
 #[derive(Default)]
 struct State {
     session: Option<Session<Stream>>,
@@ -571,6 +603,12 @@ async fn answered<T>(session: &mut Session<Stream>, command: &str, mut take: imp
     }
 }
 
+/// Runs `command`, one that changes messages, and succeeds only once its tagged OK came: the
+/// library's own calls take a connection closed meanwhile (see [`answered`]) for a change made.
+async fn done(session: &mut Session<Stream>, command: &str) -> Result<(), async_imap::error::Error> {
+    answered(session, command, |_| None::<()>).await.map(|_| ())
+}
+
 async fn tls(tcp: TcpStream, host: &str) -> Result<Stream, MailError> {
     let mut roots = rustls::RootCertStore::empty();
     roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
@@ -581,7 +619,7 @@ async fn tls(tcp: TcpStream, host: &str) -> Result<Stream, MailError> {
         .with_no_client_auth();
     let name = ServerName::try_from(host.to_owned()).map_err(backend)?;
     let stream = TlsConnector::from(Arc::new(config)).connect(name, tcp).await.map_err(backend)?;
-    Ok(Box::new(stream))
+    Ok(Box::new(Closing(stream)))
 }
 
 /// How long a server may take to accept the connection.
@@ -619,7 +657,7 @@ async fn connect(c: &Config) -> Result<Session<Stream>, MailError> {
         Err(_) => return Err(MailError::Offline(format!("{host} did not answer on port {port}"))),
     };
     let mut client = match mode {
-        Tls::None => Client::new(Box::new(tcp) as Stream),
+        Tls::None => Client::new(Box::new(Closing(tcp)) as Stream),
         Tls::Tls => Client::new(tls(tcp, host).await?),
         Tls::StartTls => {
             let mut plain = Client::new(tcp);
@@ -1135,14 +1173,14 @@ impl ImapSource {
                             let _ = session.subscribe(&dest).await;
                             session.uid_copy(&uid, &dest).await?;
                         }
-                        session.uid_store(&uid, "+FLAGS.SILENT (\\Deleted)").await?.try_collect::<Vec<_>>().await?;
-                        session.uid_expunge(&uid).await?.try_collect::<Vec<_>>().await?;
+                        done(session, &format!("UID STORE {uid} +FLAGS.SILENT (\\Deleted)")).await?;
+                        done(session, &format!("UID EXPUNGE {uid}")).await?;
                     }
                 }
                 (Op::Erase | Op::Purge, _) => {
-                    session.uid_store(&uid, "+FLAGS.SILENT (\\Deleted)").await?.try_collect::<Vec<_>>().await?;
+                    done(session, &format!("UID STORE {uid} +FLAGS.SILENT (\\Deleted)")).await?;
                     // shortcut: needs UIDPLUS; without it the message stays flagged \\Deleted rather than risk expunging others.
-                    session.uid_expunge(&uid).await?.try_collect::<Vec<_>>().await?;
+                    done(session, &format!("UID EXPUNGE {uid}")).await?;
                 }
                 (_, None) => {}
             }
@@ -1703,9 +1741,7 @@ async fn store_flag(session: &mut Session<Stream>, permanent: &[Flag<'_>], uid: 
     if !flag.starts_with('\\') && !takes_keywords(permanent) {
         return Ok(());
     }
-    let query = format!("{}FLAGS.SILENT ({flag})", if on { "+" } else { "-" });
-    session.uid_store(uid, query).await?.try_collect::<Vec<_>>().await?;
-    Ok(())
+    done(session, &format!("UID STORE {uid} {}FLAGS.SILENT ({flag})", if on { "+" } else { "-" })).await
 }
 
 fn takes_keywords(permanent: &[Flag<'_>]) -> bool {
@@ -2189,11 +2225,9 @@ impl MailSource for ImapSource {
             let older: Vec<u32> = found.into_iter().filter(|u| Some(*u) != newest).collect();
             if !older.is_empty() {
                 let set = older.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
-                session.uid_store(&set, "+FLAGS.SILENT (\\Deleted)").await?.try_collect::<Vec<_>>().await?;
+                done(session, &format!("UID STORE {set} +FLAGS.SILENT (\\Deleted)")).await?;
                 // Without UIDPLUS the copies stay flagged as deleted, which clients hide.
-                if let Ok(expunged) = session.uid_expunge(&set).await {
-                    let _ = expunged.try_collect::<Vec<_>>().await;
-                }
+                let _ = done(session, &format!("UID EXPUNGE {set}")).await;
             }
             Ok::<Vec<u32>, async_imap::error::Error>(older)
         }
@@ -2232,10 +2266,8 @@ impl MailSource for ImapSource {
             let found: Vec<u32> = session.uid_search(format!("HEADER X-BeaverMail-Draft {id}")).await?.into_iter().collect();
             if !found.is_empty() {
                 let set = found.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
-                session.uid_store(&set, "+FLAGS.SILENT (\\Deleted)").await?.try_collect::<Vec<_>>().await?;
-                if let Ok(expunged) = session.uid_expunge(&set).await {
-                    let _ = expunged.try_collect::<Vec<_>>().await;
-                }
+                done(session, &format!("UID STORE {set} +FLAGS.SILENT (\\Deleted)")).await?;
+                let _ = done(session, &format!("UID EXPUNGE {set}")).await;
             }
             Ok::<Vec<u32>, async_imap::error::Error>(found)
         }
@@ -2428,8 +2460,8 @@ impl MailSource for ImapSource {
             uids.extend(session.uid_search("DELETED").await?.into_iter().filter(|u| !listed.contains(u)));
             for chunk in uids.chunks(500) {
                 let set = chunk.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
-                session.uid_store(&set, "+FLAGS.SILENT (\\Deleted)").await?.try_collect::<Vec<_>>().await?;
-                session.uid_expunge(&set).await?.try_collect::<Vec<_>>().await?;
+                done(session, &format!("UID STORE {set} +FLAGS.SILENT (\\Deleted)")).await?;
+                done(session, &format!("UID EXPUNGE {set}")).await?;
             }
             Ok::<(), async_imap::error::Error>(())
         }

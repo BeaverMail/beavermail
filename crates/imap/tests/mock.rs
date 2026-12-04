@@ -36,7 +36,8 @@ struct Mock {
     list: Arc<Mutex<String>>,
     /// Folders of `list` left out of LSUB, as not subscribed to.
     unsubscribed: Arc<Mutex<Vec<String>>>,
-    /// A command the server answers with BYE before closing the connection, as when shutting down.
+    /// A command the server answers with BYE before closing the connection, as when shutting down
+    /// (with a leading "!", closing without one).
     bye: Arc<Mutex<Option<&'static str>>>,
     /// The server describes its message's structure in a way that breaks the protocol.
     broken: Arc<Mutex<bool>>,
@@ -127,9 +128,13 @@ async fn serve(socket: TcpStream, log: Arc<Mutex<Vec<String>>>, move_works: bool
         let line = line.trim_end().to_owned();
         let Some((tag, command)) = line.split_once(' ') else { continue };
         log.lock().unwrap().push(command.to_owned());
-        if bye.lock().unwrap().is_some_and(|b| command.contains(b)) {
-            let _ = write.write_all(b"* BYE [UNAVAILABLE] Server shutting down\r\n").await;
-            return; // closed cleanly, the command never answered
+        // A leading "!" closes without a BYE, as when the network drops.
+        let cut = *bye.lock().unwrap();
+        if let Some(b) = cut && command.contains(b.trim_start_matches('!')) {
+            if !b.starts_with('!') {
+                let _ = write.write_all(b"* BYE [UNAVAILABLE] Server shutting down\r\n").await;
+            }
+            return; // closed, the command never answered
         }
         let verb = command.to_ascii_uppercase();
         let reply = if verb.starts_with("CAPABILITY") {
@@ -301,6 +306,42 @@ async fn flags_cut_short_by_the_server_leaving_forget_no_message() {
 }
 
 #[tokio::test]
+async fn a_flag_change_cut_short_by_the_server_leaving_is_sent_again_at_the_next_sync() {
+    let mock = start(true).await;
+    let id = message_in(&mock, "INBOX").await;
+    *mock.bye.lock().unwrap() = Some("UID STORE");
+    let cut = mock.source.set_unread(id, false).await;
+    assert!(matches!(cut, Err(MailError::Offline(_))), "{cut:?}");
+    assert!(!mock.source.messages("INBOX").await.unwrap()[0].unread, "read here at once");
+    *mock.bye.lock().unwrap() = None;
+    mock.source.sync("INBOX").await.unwrap();
+    assert_eq!(mock.writes(), ["UID STORE 5 +FLAGS.SILENT (\\Seen)", "UID STORE 5 +FLAGS.SILENT (\\Seen)"], "sent again once the server is back");
+    mock.source.sync("INBOX").await.unwrap();
+    assert_eq!(mock.writes().len(), 2, "and only once");
+}
+
+#[tokio::test]
+async fn a_folder_chosen_as_the_server_leaves_is_not_taken_for_an_empty_one() {
+    let mock = start(true).await;
+    message_in(&mock, "INBOX").await;
+    *mock.bye.lock().unwrap() = Some("!EXAMINE");
+    let cut = mock.source.sync("INBOX").await;
+    assert!(matches!(cut, Err(MailError::Offline(_))), "{cut:?}");
+    assert_eq!(mock.source.messages("INBOX").await.unwrap().len(), 1, "nothing forgotten");
+}
+
+#[tokio::test]
+async fn new_mail_cut_short_by_the_server_leaving_is_not_taken_for_none() {
+    let mock = start(true).await;
+    mock.source.mailboxes().await.unwrap();
+    *mock.bye.lock().unwrap() = Some("INTERNALDATE");
+    assert!(matches!(mock.source.sync("INBOX").await, Err(MailError::Offline(_))));
+    *mock.bye.lock().unwrap() = None;
+    mock.source.sync("INBOX").await.unwrap();
+    assert_eq!(mock.source.messages("INBOX").await.unwrap().len(), 1, "asked for again, not skipped");
+}
+
+#[tokio::test]
 async fn reading_flags_are_stored() {
     let mock = start(true).await;
     let id = message_in(&mock, "INBOX").await;
@@ -454,6 +495,15 @@ async fn a_sync_of_the_inbox_tells_the_quota_and_others_do_not() {
     let quota = mock.source.sync("INBOX").await.unwrap().quota.expect("the server has limits");
     assert_eq!((quota.storage, quota.messages, quota.percent()), (Some((1000, 1000)), Some((10, 500)), 100));
     assert_eq!(mock.source.sync("Archive").await.unwrap().quota, None);
+}
+
+#[tokio::test]
+async fn an_erase_cut_short_by_the_server_leaving_keeps_the_message_here() {
+    let mock = start(true).await;
+    let id = message_in(&mock, "Trash").await;
+    *mock.bye.lock().unwrap() = Some("UID EXPUNGE");
+    assert!(matches!(mock.source.erase(id).await, Err(MailError::Offline(_))));
+    assert_eq!(mock.source.messages("Trash").await.unwrap().len(), 1, "not gone until the server says so");
 }
 
 #[tokio::test]
