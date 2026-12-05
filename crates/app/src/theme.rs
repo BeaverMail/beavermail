@@ -123,12 +123,16 @@ pub fn bold() -> egui::FontFamily {
     egui::FontFamily::Name("bold".into())
 }
 
-/// Inter (SIL OFL, see `assets/fonts/Inter-LICENSE.txt`) first in the proportional family; egui's defaults stay as fallback for symbols.
+/// Inter (SIL OFL, see `assets/fonts/Inter-LICENSE.txt`) first in the proportional family; egui's defaults stay as fallback for symbols and emoji.
 /// `Inter-SemiBold.ttf` is the same font at weight 600 (`fonttools varLib.instancer InterVariable.ttf wght=600 opsz=14`).
 fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert("Inter".into(), Arc::new(egui::FontData::from_static(include_bytes!("../assets/fonts/InterVariable.ttf"))));
     fonts.font_data.insert("InterSemiBold".into(), Arc::new(egui::FontData::from_static(include_bytes!("../assets/fonts/Inter-SemiBold.ttf"))));
+    // egui's own Noto Emoji is an old cut that lacks most emoji after Unicode 8 (🤖, 🧩, 🫡): the current one
+    // (`NotoEmoji-LICENSE.txt`, `fonttools varLib.instancer NotoEmoji[wght].ttf wght=400`) takes its place, scaled as egui does.
+    let emoji = egui::FontData::from_static(include_bytes!("../assets/fonts/NotoEmoji-Regular.ttf"));
+    fonts.font_data.insert("NotoEmoji-Regular".into(), Arc::new(emoji.tweak(egui::FontTweak { scale: 0.81, ..Default::default() })));
     if let Some(family) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
         family.insert(0, "Inter".into());
     }
@@ -258,4 +262,30 @@ pub fn avatar_colors(name: &str, dark: bool) -> (Color32, Color32) {
     let hash = name.bytes().fold(5381u32, |h, b| h.wrapping_mul(33) ^ u32::from(b));
     let hue = rgb(HUES[hash as usize % HUES.len()]);
     if dark { (hue.gamma_multiply(0.28), hue) } else { (hue.gamma_multiply(0.18), hue.gamma_multiply(0.85)) }
+}
+
+#[cfg(test)]
+mod tests {
+    use eframe::egui;
+
+    #[test]
+    fn emoji_after_unicode_8_have_glyphs() {
+        let ctx = egui::Context::default();
+        super::apply(&ctx);
+        // Fonts set in one pass are in use from the next.
+        for _ in 0..2 {
+            ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+        }
+        // egui's `has_glyph` counts as missing whatever the face holding '◻' draws (Noto Emoji): compare with that glyph instead.
+        for family in [egui::FontFamily::Proportional, super::bold()] {
+            let uv = |c: char| {
+                let galley = ctx.fonts_mut(|f| f.layout_no_wrap(c.to_string(), egui::FontId::new(15.0, family.clone()), egui::Color32::WHITE));
+                galley.rows[0].glyphs[0].uv_rect
+            };
+            let missing = uv('\u{378}');
+            for c in "🤖🥳🧩🪄🫡🚢".chars() {
+                assert_ne!(uv(c), missing, "{c}");
+            }
+        }
+    }
 }
