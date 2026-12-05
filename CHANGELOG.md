@@ -2,6 +2,31 @@
 
 What changed in each version of BeaverMail, newest first.
 
+## 0.5.0 – 2026-12-05
+
+### Added
+
+- Saved searches: Save search… beside Search in keeps a search by name, listed under Saved searches at the top of the sidebar with the labels after them. A click searches again, Rename… and Delete are in its menu, Ctrl+K lists them, and one opened then changed can be updated or saved as a new one.
+- Folders… in an account's menu and settings chooses the folders shown and downloaded, saved as the server's subscriptions; only the subscribed folders are shown, those with a role always.
+- Contacts on this computer: an address book never synced, holding the contacts saved here before. Import contacts… reads a vCard file (any version) or a CSV from Google, Outlook or Thunderbird, Export… on a card saves it as a vCard, and contacts are moved or copied between address books from their menu, their card or by dragging.
+- Contact cards ask before discarding unsaved changes, the birthday is picked as day, month and optional year and shown with the age, and the photo is changed on the avatar.
+- Calendar, Tasks, Attachments and Contacts open in a tab of their own beside the message tabs, Ctrl+1 to Ctrl+5 (Cmd on macOS) go to each part of the app, and the tabs open when the app closes open again at the next start.
+- Reminders of events and tasks: a system notification and a panel with Open, Snooze and Dismiss, those missed while the app was closed shown at the next start. They are set in the event dialog and the task's details, with a default for new events in Settings › Calendars.
+
+### Changed
+
+- An event's details open over the calendar beside it, and a double click opens it to change it. Today stands out in the week and the month, and the agenda shows each day's date.
+- Closing the message tab shown goes back where it was opened from.
+- A message moved counts and is listed at once in the folder it goes to, and a folder whose count changed on the server is brought up to date in the background, ready when opened.
+
+### Fixed
+
+- A message read here whose change never reached the server no longer stays unread there, counted in the Inbox and nowhere in the list: flag changes are sent again until the server confirms them, and every folder's flags are read again once a run.
+- A connection the server closes in the middle of a command no longer reads as a complete answer: a folder is no longer emptied here, new mail no longer skipped, and a change cut short is sent again.
+- Counts no longer go back for a moment after a move or emptying a folder.
+- Emoji added to Unicode after 2015 show everywhere, no longer as an empty square.
+- The simplified view lays out the cells of a row side by side, as a browser does.
+
 ## 0.4.1 – 2026-11-26
 
 ### Added
