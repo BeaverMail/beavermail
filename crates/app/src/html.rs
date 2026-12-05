@@ -211,6 +211,25 @@ impl Walker {
             }
             return;
         }
+        if name == "tr"
+            && let Some(lines) = inline_row(el, &style)
+        {
+            for line in lines {
+                self.start(Kind::Line);
+                self.runs = line;
+                self.flush();
+            }
+            self.kind = if matches!(outer_kind, Kind::Heading(_) | Kind::Item | Kind::Quote | Kind::Pre) { Kind::Para } else { outer_kind };
+            return;
+        }
+        if name == "tr" && is_spacer(el) {
+            // The room a layout leaves between its parts: what comes before it ends a paragraph.
+            self.flush();
+            if let Some(last) = self.blocks.last_mut().filter(|b| b.kind == Kind::Line) {
+                last.kind = Kind::Para;
+            }
+            return;
+        }
         match name {
             "p" | "div" | "section" | "article" | "header" | "footer" | "main" | "aside" | "nav" | "table" | "tbody" | "thead" | "tfoot" | "tr" | "address" | "figure" | "dl" => self.start(Kind::Para),
             "td" | "th" | "dd" | "dt" | "figcaption" | "caption" => self.start(Kind::Line),
@@ -341,14 +360,74 @@ fn data_table(table: ElementRef<'_>, style: &Style) -> Option<(bool, Vec<Vec<Vec
     (rows.iter().filter(|r| r.len() >= 2).count() >= 2).then_some((header, rows))
 }
 
-/// A cell's content on one line: its paragraphs and lines joined by spaces.
-fn cell_runs(cell: ElementRef<'_>, style: &Style) -> Vec<Run> {
+/// A cell's content as the blocks it is made of.
+fn cell_blocks(cell: ElementRef<'_>, style: &Style) -> Vec<Block> {
     let style = Style { bold: style.bold || cell.value().name() == "th", ..style.clone() };
     let mut walker = Walker { blocks: Vec::new(), runs: Vec::new(), kind: Kind::Line, depth: 0, marker: None, lists: Vec::new(), pre: false, continued: false, quoted: 0 };
     walker.element(cell, &style);
     walker.flush();
+    walker.blocks
+}
+
+/// A row of a layout table whose cells each hold a few short lines (a rating scale, a bar of
+/// links, an item of a receipt with its price) as lines with its cells side by side, as a browser
+/// draws them: the first line of each cell, then the second, and so on. Rows of longer cells are
+/// columns of prose and flow one cell after the other.
+fn inline_row(tr: ElementRef<'_>, style: &Style) -> Option<Vec<Vec<Run>>> {
+    const MAX_LINE: usize = 40;
+    let mut cells = Vec::new();
+    for cell in tr.children().filter_map(ElementRef::wrap).filter(|c| matches!(c.value().name(), "td" | "th")) {
+        let blocks = cell_blocks(cell, style);
+        if blocks.is_empty() {
+            continue;
+        }
+        for block in &blocks {
+            let length: usize = block.runs.iter().map(|r| match r {
+                Run::Text { text, .. } | Run::Link { text, .. } => text.chars().count(),
+            }).sum();
+            if !matches!(block.kind, Kind::Line | Kind::Para) || length > MAX_LINE {
+                return None;
+            }
+        }
+        cells.push(blocks);
+    }
+    if cells.len() < 2 {
+        return None;
+    }
+    let height = cells.iter().map(Vec::len).max().unwrap_or(0);
+    let lines = (0..height)
+        .map(|i| {
+            let mut runs = Vec::new();
+            for block in cells.iter_mut().filter_map(|c| c.get_mut(i)) {
+                if !runs.is_empty() {
+                    runs.push(Run::Text { text: "   ".into(), bold: false, italic: false, code: false, strike: false });
+                }
+                runs.append(&mut block.runs);
+            }
+            runs
+        })
+        .collect();
+    Some(lines)
+}
+
+/// An empty row a layout uses for room between its parts: no text nor picture, a cell at least 12 px high.
+fn is_spacer(tr: ElementRef<'_>) -> bool {
+    const MIN_HEIGHT: f32 = 12.0;
+    let px = |v: &str| v.trim().trim_end_matches("px").trim().parse::<f32>().ok();
+    let empty = tr.text().all(|t| t.chars().all(|c| c.is_whitespace() || c == '\u{a0}'))
+        && !tr.descendants().filter_map(ElementRef::wrap).any(|e| e.value().name() == "img");
+    empty
+        && tr.children().filter_map(ElementRef::wrap).filter(|c| matches!(c.value().name(), "td" | "th")).any(|c| {
+            let style = c.value().attr("style").unwrap_or_default();
+            let styled = style.split(';').filter_map(|d| d.split_once(':')).find(|(k, _)| k.trim().eq_ignore_ascii_case("height")).and_then(|(_, v)| px(v));
+            c.value().attr("height").and_then(px).or(styled).is_some_and(|h| h >= MIN_HEIGHT)
+        })
+}
+
+/// A cell's content on one line: its paragraphs and lines joined by spaces.
+fn cell_runs(cell: ElementRef<'_>, style: &Style) -> Vec<Run> {
     let mut runs = Vec::new();
-    for block in walker.blocks {
+    for block in cell_blocks(cell, style) {
         if !runs.is_empty() {
             runs.push(Run::Text { text: " ".into(), bold: false, italic: false, code: false, strike: false });
         }
@@ -747,6 +826,26 @@ mod tests {
         let story = format!("<table><tr><td>{}</td><td>x</td></tr><tr><td>a</td><td>b</td></tr></table>", "long text ".repeat(20));
         assert!(blocks(&story).iter().all(|b| !matches!(b.kind, Kind::Table { .. })), "long cells are prose laid out in columns");
         assert!(blocks("<table><tr><td>a</td><td>b</td></tr></table>").iter().all(|b| !matches!(b.kind, Kind::Table { .. })), "one row is a layout");
+    }
+
+    #[test]
+    fn a_layout_row_of_short_cells_stays_one_line_and_columns_of_prose_flow() {
+        let scale: String = (0..=3).map(|n| format!("<td></td><td><table><tr><td><a href='https://survey.example/{n}'><b>{n}</b></a></td></tr></table></td>")).collect();
+        let html = format!("<table><tr><td>Would you recommend us?</td></tr><tr>{scale}</tr><tr><td>Thanks</td></tr></table>");
+        let b = blocks(&html);
+        assert_eq!(texts(&b), ["Would you recommend us?", "0   1   2   3", "Thanks"]);
+        assert!(matches!(&b[1].runs[0], Run::Link { text, .. } if text == "0"), "the cells keep their links");
+
+        let column = "A long paragraph of prose in its own column";
+        let html = format!("<table><tr><td>{column}</td><td>{column}</td></tr></table>");
+        assert_eq!(texts(&blocks(&html)), [column, column]);
+
+        let receipt = "<table><tr><td><table><tr><td>Seat</td></tr></table><table><tr><td height=3>&nbsp;</td></tr></table><table><tr><td>Qty 2</td></tr></table></td>\
+            <td style='width:16px'>&nbsp;</td><td><table><tr><td>$4.00</td></tr></table><table><tr><td>$2.00 each</td></tr></table></td></tr>\
+            <tr><td colspan=3 height=24>&nbsp;</td></tr><tr><td>Total</td><td></td><td>$4.00</td></tr></table>";
+        let b = blocks(receipt);
+        assert_eq!(texts(&b), ["Seat   $4.00", "Qty 2   $2.00 each", "Total   $4.00"]);
+        assert_eq!((b[0].kind, b[1].kind), (Kind::Line, Kind::Para), "the spacer row leaves room after the item, the thin one does not");
     }
 
     #[test]
