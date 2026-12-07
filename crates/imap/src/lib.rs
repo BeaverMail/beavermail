@@ -859,9 +859,10 @@ fn header_fields(uid: u32, raw: &[u8], message: &mail_parser::Message<'_>) -> He
     let date = message.date();
     Header {
         uid,
-        from_name: sender.and_then(|a| a.name()).unwrap_or_default().to_owned(),
+        // Written plainly: what the list shows, searches and the checks on the sender read.
+        from_name: beavermail_core::plain_letters(sender.and_then(|a| a.name()).unwrap_or_default()).into_owned(),
         from_addr: sender.and_then(|a| a.address()).unwrap_or_default().to_owned(),
-        subject: message.subject().unwrap_or_default().to_owned(),
+        subject: beavermail_core::plain_letters(message.subject().unwrap_or_default()).into_owned(),
         received: date.map_or_else(String::new, |d| format!("{:04}-{:02}-{:02} {:02}:{:02}", d.year, d.month, d.day, d.hour, d.minute)),
         timestamp: date.map_or(0, |d| d.to_timestamp()),
         priority: priority(message),

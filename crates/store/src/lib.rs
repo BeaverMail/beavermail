@@ -311,7 +311,7 @@ pub struct ContactCard {
 /// (" nicolo rossi n rossi x org"): a word starts after a space.
 pub fn fold(text: &str) -> String {
     let mut out = String::from(" ");
-    for c in text.to_lowercase().chars() {
+    for c in beavermail_core::plain_letters(text).to_lowercase().chars() {
         let plain = match c {
             'à'..='å' | 'ā' | 'ă' | 'ą' => "a",
             'æ' => "ae",
@@ -957,6 +957,21 @@ fn migrate(conn: &Connection) -> Result<(), MailError> {
                  PRAGMA user_version = 28;",
             )
             .map_err(db)?;
+        }
+        // Version 29: senders' names and subjects with styled letters written plainly, as the
+        // messages fetched from now on are (see `plain_letters`).
+        if version < 29 {
+            let rows: Vec<(i64, String, String)> = conn
+                .prepare("SELECT id, from_name, subject FROM messages")
+                .and_then(|mut stmt| stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect())
+                .map_err(db)?;
+            for (id, name, subject) in rows {
+                let (plain_name, plain_subject) = (beavermail_core::plain_letters(&name), beavermail_core::plain_letters(&subject));
+                if plain_name != name || plain_subject != subject {
+                    conn.execute("UPDATE messages SET from_name = ?2, subject = ?3 WHERE id = ?1", params![id, plain_name, plain_subject]).map_err(db)?;
+                }
+            }
+            conn.execute_batch("PRAGMA user_version = 29;").map_err(db)?;
         }
     Ok(())
 }

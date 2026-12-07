@@ -353,6 +353,33 @@ fn shown() -> bool {
     true
 }
 
+/// `text` with letters and digits styled by other code points written plainly: the bold, italic,
+/// script and other "mathematical" letters (𝗔𝗖𝗠𝗘) and the full-width ones (ＡＣＭＥ), which senders
+/// use to make a name stand out and to get it past filters looking for it, and which fonts often lack.
+/// shortcut: the mathematical Greek letters stay as they are; add them if spam starts using them.
+pub fn plain_letters(text: &str) -> std::borrow::Cow<'_, str> {
+    let plain = |c: char| -> Option<char> {
+        let n = c as u32;
+        let letter = |i: u32| char::from_u32(if i < 26 { 'A' as u32 + i } else { 'a' as u32 + i - 26 });
+        match n {
+            // Thirteen styles of A to Z then a to z, from bold to monospace.
+            0x1D400..=0x1D6A3 => letter((n - 0x1D400) % 52),
+            0x1D6A4 => Some('i'),
+            0x1D6A5 => Some('j'),
+            // Five styles of 0 to 9.
+            0x1D7CE..=0x1D7FF => char::from_u32('0' as u32 + (n - 0x1D7CE) % 10),
+            0xFF10..=0xFF19 => char::from_u32('0' as u32 + n - 0xFF10),
+            0xFF21..=0xFF3A => letter(n - 0xFF21),
+            0xFF41..=0xFF5A => letter(n - 0xFF41 + 26),
+            _ => None,
+        }
+    };
+    if text.chars().all(|c| plain(c).is_none()) {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    std::borrow::Cow::Owned(text.chars().map(|c| plain(c).unwrap_or(c)).collect())
+}
+
 /// "Ada Lovelace <ada@x.org>" as an item of an address list: the name quoted when it has a character
 /// that would cut it short (a comma, a colon, parentheses, an @…), the address alone when there is no
 /// name or the name is the address.
@@ -928,6 +955,14 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn styled_letters_are_written_plainly_and_the_rest_left_alone() {
+        assert_eq!(plain_letters("' 𝗔𝗖𝗠𝗘-𝗥𝗢𝗔𝗗𝗦 '"), "' ACME-ROADS '");
+        assert_eq!(plain_letters("𝐀𝐳 𝑎 𝓩 𝔷 𝕒 𝚣 𝟎𝟗 𝟿"), "Az a Z z a z 09 9");
+        assert_eq!(plain_letters("ＡＣＭＥ ａｃｍｅ ２０２６"), "ACME acme 2026");
+        assert!(matches!(plain_letters("Café 🛣\u{fe0f} α"), std::borrow::Cow::Borrowed("Café 🛣\u{fe0f} α")), "nothing to change, nothing copied");
+    }
 
     #[test]
     fn mail_goes_out_under_the_users_name_unless_it_is_only_the_login() {
