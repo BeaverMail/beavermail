@@ -1217,7 +1217,13 @@ pub enum ChipAction {
 /// `ticked` is `None` when the message has a single attachment.
 pub fn attachment_chip(ui: &mut Ui, t: &Tokens, file: &Attachment, ticked: Option<bool>) -> Option<ChipAction> {
     let mut chosen = None;
-    egui::Frame::new()
+    // A wrapped row cannot tell a frame's width before drawing it: the one it had decides.
+    let id = ui.id().with(("attachment_chip", file.index, &file.name));
+    let known = ui.data(|d| d.get_temp::<f32>(id));
+    if known.is_some_and(|w| w > ui.available_size_before_wrap().x) && ui.cursor().left() > ui.max_rect().left() {
+        ui.end_row();
+    }
+    let drawn = egui::Frame::new()
         .fill(t.input)
         .stroke(egui::Stroke::new(1.0, t.border_strong))
         .corner_radius(CornerRadius::same(CONTROL_RADIUS))
@@ -1245,6 +1251,11 @@ pub fn attachment_chip(ui: &mut Ui, t: &Tokens, file: &Attachment, ticked: Optio
                 }
             });
         });
+    let width = drawn.response.rect.width();
+    if known != Some(width) {
+        ui.data_mut(|d| d.insert_temp(id, width));
+        ui.ctx().request_repaint();
+    }
     chosen
 }
 
