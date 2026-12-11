@@ -172,6 +172,25 @@ mod tests {
     }
 
     #[test]
+    fn a_style_or_font_that_does_not_load_leaves_the_message_readable() {
+        // One refused where it is asked for, one that fails on its way: no server on this computer is reached.
+        for style in ["https://shop.example/track/open.php", "http://127.0.0.1:1/a.css"] {
+            let html = format!(
+                r#"<html><head><link rel="stylesheet" href="{style}"><style>@font-face {{ font-family: "Own"; src: url("http://127.0.0.1:1/own.ttf") format("truetype"); }}</style></head><body style="margin:0"><p style="margin:0;font:40px Own">Hello there</p></body></html>"#
+            );
+            let mut page = Page::new(&egui::Context::default(), &html, &[], 400.0, 1.0, true, &[]).unwrap();
+            for _ in 0..100 {
+                page.refresh();
+                if page.size.y > 30.0 && page.net.settled() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(page.size.y > 30.0, "{style}: {:?}", page.size);
+        }
+    }
+
+    #[test]
     fn remote_images_are_fetched_only_after_consent_and_without_identifying_headers() {
         use std::io::{Read, Write};
         const PNG: &[u8] = &[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53, 0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0x00, 0x00, 0x03, 0x01, 0x01, 0x00, 0xc9, 0xfe, 0x92, 0xef, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82];

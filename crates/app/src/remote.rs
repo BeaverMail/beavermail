@@ -92,9 +92,7 @@ impl Net {
                         Source::Remote => get(&agent, url.clone()).map(Bytes::from),
                         Source::Own(bytes) => Some(bytes),
                     };
-                    if let Some(bytes) = bytes {
-                        handler.bytes(url.to_string(), bytes);
-                    }
+                    handler.bytes(url.to_string(), bytes.unwrap_or_default());
                     done.fetch_add(1, Ordering::Relaxed);
                     wake();
                 }
@@ -116,18 +114,19 @@ impl Net {
 }
 
 impl NetProvider for Net {
+    /// Every request is answered, with nothing when it is refused or fails: the page is not drawn until
+    /// the stylesheets of its head have an answer.
     fn fetch(&self, _doc_id: usize, request: Request, handler: Box<dyn NetHandler>) {
-        if let Some(cid) = beavermail_core::content_id(request.url.as_str()) {
-            if let Some(bytes) = self.own.get(&cid) {
-                self.start(request.url, Source::Own(bytes.clone()), handler);
-            }
-            return;
-        }
-        if !self.remote || self.blocked.contains(request.url.as_str()) || tracking(&request.url) {
-            return;
-        }
-        if request.method == blitz_traits::net::Method::GET && self.requested.fetch_add(1, Ordering::Relaxed) < MAX_FILES {
-            self.start(request.url, Source::Remote, handler);
+        let url = request.url;
+        let source = if let Some(cid) = beavermail_core::content_id(url.as_str()) {
+            self.own.get(&cid).cloned().map(Source::Own)
+        } else {
+            let wanted = self.remote && !self.blocked.contains(url.as_str()) && !tracking(&url) && request.method == blitz_traits::net::Method::GET;
+            (wanted && self.requested.fetch_add(1, Ordering::Relaxed) < MAX_FILES).then_some(Source::Remote)
+        };
+        match source {
+            Some(source) => self.start(url, source, handler),
+            None => handler.bytes(url.to_string(), Bytes::new()),
         }
     }
 
