@@ -2,6 +2,19 @@
 
 What changed in each version of BeaverMail, newest first.
 
+## 0.5.1 – 2026-12-11
+
+### Added
+
+- Pictures a message carries show in its text, in the original and the simplified view, without asking since nothing is fetched. Plain text lists them with the attachments, to open and save, and a forward takes them along.
+
+### Fixed
+
+- A picture or a document the sender placed in the text, but which the text does not show, is listed as an attachment, no longer lost.
+- A message whose stylesheet does not load shows without it in the original view, no longer as a blank page.
+- Three attachments or more go to the next line when they do not fit, no longer past the edge of the reader.
+- Senders' names and subjects written in styled letters show in plain letters, no longer as empty squares, and the sender checks recognise a brand dressed up that way.
+
 ## 0.5.0 – 2026-12-05
 
 ### Added
