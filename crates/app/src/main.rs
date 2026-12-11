@@ -551,6 +551,8 @@ struct OpenBody {
     simplified: Option<Vec<html::Block>>,
     /// The HTML drawn as its sender styled it, made when first shown (and again for another width).
     original: Option<original::Page>,
+    /// Its own pictures for the simplified view, read in the background when first shown.
+    pictures: Option<OwnPictures>,
     /// The user agreed to load remote content for this message.
     remote: bool,
     /// The HTML links to images, styles or fonts on a server.
@@ -567,8 +569,55 @@ struct OpenBody {
 
 impl OpenBody {
     fn new(p: Prepared) -> Self {
-        Self { data: p.data, plain: p.plain, simplified: p.simplified, original: None, remote: false, has_remote: p.has_remote, trackers: p.trackers, findings: p.findings, folds: p.folds, quoted: false }
+        Self { data: p.data, plain: p.plain, simplified: p.simplified, original: None, pictures: None, remote: false, has_remote: p.has_remote, trackers: p.trackers, findings: p.findings, folds: p.folds, quoted: false }
     }
+}
+
+/// The pictures a message carries, decoded on a thread of their own: a photo takes long enough to
+/// freeze the window.
+struct OwnPictures {
+    read: Arc<std::sync::OnceLock<Vec<(String, egui::ColorImage)>>>,
+    ready: body::Pictures,
+}
+
+impl OwnPictures {
+    fn read(ctx: &egui::Context, embedded: &[beavermail_core::Embedded]) -> Self {
+        let read = Arc::new(std::sync::OnceLock::new());
+        if !embedded.is_empty() {
+            let (ctx, embedded, done) = (ctx.clone(), embedded.to_vec(), read.clone());
+            std::thread::spawn(move || {
+                let _ = done.set(embedded.iter().filter_map(|e| Some((e.cid.clone(), own_picture(&e.bytes)?))).collect());
+                drop(done); // the frame asked for takes them, which needs the only handle
+                ctx.request_repaint();
+            });
+        }
+        Self { read, ready: body::Pictures::new() }
+    }
+
+    /// Those read so far, as textures.
+    fn ready(&mut self, ctx: &egui::Context) -> &body::Pictures {
+        if let Some(read) = Arc::get_mut(&mut self.read).and_then(std::sync::OnceLock::take) {
+            self.ready = read.into_iter().map(|(cid, picture)| (cid, ctx.load_texture("own_picture", picture, egui::TextureOptions::LINEAR))).collect();
+        }
+        &self.ready
+    }
+}
+
+/// A picture of a message ready to draw, upright and no larger than the reader needs; `None` for one
+/// that does not decode.
+fn own_picture(bytes: &[u8]) -> Option<egui::ColorImage> {
+    use image::ImageDecoder;
+    /// Twice the reader's column, for screens with two pixels per point; and what a texture can hold.
+    const MAX: (u32, u32) = (1600, 8192);
+    let mut decoder = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_decoder().ok()?;
+    let orientation = decoder.orientation().ok()?;
+    let mut picture = image::DynamicImage::from_decoder(decoder).ok()?;
+    picture.apply_orientation(orientation);
+    if picture.width() > MAX.0 || picture.height() > MAX.1 {
+        picture = picture.thumbnail(MAX.0, MAX.1);
+    }
+    let picture = picture.to_rgba8();
+    Some(egui::ColorImage::from_rgba_unmultiplied([picture.width() as usize, picture.height() as usize], picture.as_raw()))
 }
 
 /// An [`OpenBody`] without what is drawn on screen, made in the background: parsing the HTML and
@@ -607,7 +656,7 @@ struct ReaderOutcome {
     /// An attachment of a message to open or save: its position and what to do.
     attachment: Option<(MessageId, u32, views::ChipAction)>,
     /// "Save all" or "Save selected" was pressed on this message.
-    save_many: Option<MessageId>,
+    save_many: Option<(MessageId, Vec<u32>)>,
     /// Remote content may always (or never) be loaded for this sender: (address, allowed).
     allow_sender: Option<(String, bool)>,
     /// The spam correction the user chose for the open message.
@@ -649,7 +698,7 @@ struct Said {
     collapse: bool,
     url: Option<String>,
     attachment: Option<(u32, views::ChipAction)>,
-    save_many: bool,
+    save_many: Vec<u32>,
     mode: Option<DisplayMode>,
     remember: Option<DisplayMode>,
     allow_sender: Option<bool>,
@@ -669,7 +718,7 @@ impl ReaderOutcome {
         self.collapse = said.collapse.then_some(id).or(self.collapse);
         self.url = said.url.or(self.url.take());
         self.attachment = said.attachment.map(|(index, what)| (id, index, what)).or(self.attachment);
-        self.save_many = said.save_many.then_some(id).or(self.save_many);
+        self.save_many = (!said.save_many.is_empty()).then_some((id, said.save_many)).or(self.save_many.take());
         self.mode = said.mode.map(|mode| (id, mode)).or(self.mode);
         self.remember = said.remember.map(|mode| (m.address.clone(), mode)).or(self.remember.take());
         self.allow_sender = said.allow_sender.map(|allow| (m.address.clone(), allow)).or(self.allow_sender.take());
@@ -4370,7 +4419,7 @@ impl BeaverApp {
     }
 
     fn use_attachment(&mut self, id: MessageId, index: u32, what: views::ChipAction) {
-        let name = self.body_of(id).and_then(|b| b.data.attachments.iter().find(|a| a.index == index)).map(|a| a.name.clone());
+        let name = self.body_of(id).and_then(|b| b.data.files().find(|a| a.index == index)).map(|a| a.name.clone());
         match what {
             views::ChipAction::Toggle => {
                 if !self.attach_selected.remove(&(id.0, index)) {
@@ -4388,12 +4437,6 @@ impl BeaverApp {
         }
     }
 
-    /// The ticked attachments of message `id`, or all of them when none is ticked.
-    fn chosen_attachments(&self, id: MessageId) -> Vec<u32> {
-        let ticked: Vec<u32> = self.attach_selected.iter().filter(|(m, _)| *m == id.0).map(|(_, i)| *i).collect();
-        if ticked.is_empty() { self.body_of(id).iter().flat_map(|b| b.data.attachments.iter().map(|a| a.index)).collect() } else { ticked }
-    }
-
     fn fetch_attachment(&mut self, id: MessageId, index: u32) {
         let Some(source) = self.serial_of(id).and_then(|s| self.view(s)?.source.clone()) else { return };
         self.spawn(async move { Event::Attachment(source.attachment(id, index).await) });
@@ -4403,7 +4446,7 @@ impl BeaverApp {
     /// a folder (names that exist get a number, nothing is overwritten).
     fn save_attachments(&mut self, id: MessageId, indexes: Vec<u32>) {
         let Some(source) = self.serial_of(id).and_then(|s| self.view(s)?.source.clone()) else { return };
-        let listed = |i: u32| self.body_of(id).and_then(|b| b.data.attachments.iter().find(|a| a.index == i)).or_else(|| self.library.file((id, i)).map(|f| &f.file));
+        let listed = |i: u32| self.body_of(id).and_then(|b| b.data.files().find(|a| a.index == i)).or_else(|| self.library.file((id, i)).map(|f| &f.file));
         let names: Vec<(u32, String)> = indexes.iter().filter_map(|i| listed(*i)).map(|a| (a.index, attachments::safe_name(&a.name))).collect();
         let Some(first) = names.first().map(|(_, n)| n.clone()) else { return };
         self.spawn(async move {
@@ -8389,7 +8432,7 @@ impl BeaverApp {
         let own = if alias.is_empty() { view.account.address() } else { alias.as_str() };
         let key = view.account.key();
         let compose = match action {
-            Action::Forward => compose::Compose::forward(view.serial, &key, summary, body, &body.attachments),
+            Action::Forward => compose::Compose::forward(view.serial, &key, summary, body, &body.files().cloned().collect::<Vec<_>>()),
             _ => compose::Compose::reply(view.serial, own, summary, body, matches!(action, Action::ReplyAll)),
         };
         let mut compose = compose.with_signature(view.account.signature_for(&alias));
@@ -11553,22 +11596,28 @@ impl BeaverApp {
                         // A line cut short shows every address on hover.
                         ui.add(egui::Label::new(RichText::new(format!("{label}: {}", list.join(", "))).size(13.0).color(t.text_dim)).truncate());
                     }
+                    let stored = settings.mode_for(&m.address);
+                    let mode = view_modes.get(&m.id).copied().unwrap_or(stored);
+                    // Plain text does not show the pictures of the HTML: they are listed with the files.
+                    let listed = if mode == DisplayMode::Plain { usize::MAX } else { body.data.attachments.len() };
                     // The calendar file of an invitation is its card above: not listed again.
                     let files: Vec<&beavermail_core::Attachment> = body
                         .data
-                        .attachments
-                        .iter()
+                        .files()
+                        .take(listed)
                         .filter(|f| body.data.calendar.is_none() || !(f.mime.eq_ignore_ascii_case("text/calendar") || f.name.to_lowercase().ends_with(".ics")))
                         .collect();
                     if !files.is_empty() {
                         ui.add_space(10.0);
                         let many = files.len() > 1;
-                        let ticked = selected_files.iter().filter(|(id, _)| *id == m.id.0).count();
+                        let ticked: Vec<u32> = files.iter().map(|f| f.index).filter(|i| selected_files.contains(&(m.id.0, *i))).collect();
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(format!("{} attachment{}", files.len(), if many { "s" } else { "" })).size(13.0).color(t.text_dim));
                             if many {
-                                let label = if ticked == 0 { "Save all…".to_owned() } else { format!("Save selected ({ticked})…") };
-                                said.save_many = ui.button(label).clicked();
+                                let label = if ticked.is_empty() { "Save all…".to_owned() } else { format!("Save selected ({})…", ticked.len()) };
+                                if ui.button(label).clicked() {
+                                    said.save_many = if ticked.is_empty() { files.iter().map(|f| f.index).collect() } else { ticked };
+                                }
                             }
                         });
                         ui.add_space(2.0);
@@ -11580,8 +11629,6 @@ impl BeaverApp {
                             }
                         });
                     }
-                    let stored = settings.mode_for(&m.address);
-                    let mode = view_modes.get(&m.id).copied().unwrap_or(stored);
                     if body.simplified.is_some() {
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
@@ -11606,7 +11653,7 @@ impl BeaverApp {
                         let remote = !work_offline && (body.remote || (settings.allows_remote(&m.address) && !suspicious));
                         if !body.original.as_ref().is_some_and(|p| p.fits(width, scale, remote)) {
                             let drawing = std::time::Instant::now();
-                            body.original = original::Page::new(ui.ctx(), source, width, scale, remote, &body.trackers);
+                            body.original = original::Page::new(ui.ctx(), source, &body.data.embedded, width, scale, remote, &body.trackers);
                             log::debug!("message {}: original HTML drawn in {:.0?}", m.id.0, drawing.elapsed());
                         }
                         if body.has_remote {
@@ -11629,7 +11676,12 @@ impl BeaverApp {
                             (Some(simplified), DisplayMode::Simplified) => (simplified, body.folds.1),
                             _ => (&body.plain, body.folds.0),
                         };
-                        said.url = body::reply_body(ui, t, blocks, fold, &mut body.quoted);
+                        let none = body::Pictures::new();
+                        let pictures = match mode {
+                            DisplayMode::Simplified => body.pictures.get_or_insert_with(|| OwnPictures::read(ui.ctx(), &body.data.embedded)).ready(ui.ctx()),
+                            _ => &none,
+                        };
+                        said.url = body::reply_body(ui, t, blocks, pictures, fold, &mut body.quoted);
                     }
                 });
                 said
@@ -12109,8 +12161,8 @@ impl eframe::App for BeaverApp {
         if let Some((id, index, what)) = attachment {
             self.use_attachment(id, index, what);
         }
-        if let Some(id) = save_many {
-            self.save_attachments(id, self.chosen_attachments(id));
+        if let Some((id, indexes)) = save_many {
+            self.save_attachments(id, indexes);
         }
         if let Some(url) = url {
             ui.ctx().open_url(egui::OpenUrl::new_tab(url));

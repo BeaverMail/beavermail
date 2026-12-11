@@ -39,31 +39,12 @@ pub fn method(links: &[String], one_click: bool, trusted: bool) -> Option<Method
 /// A `mailto:` link as the email it asks for; "unsubscribe" when it names no subject.
 fn mail(link: &str) -> Option<Method> {
     let url = Url::parse(link).ok().filter(|u| u.scheme() == "mailto")?;
-    let to = percent_decode(url.path());
+    let to = beavermail_core::percent_decode(url.path());
     if !to.contains('@') || to.contains([',', ' ']) {
         return None; // one address only: this is not a way to send mail to a list of strangers
     }
     let field = |name: &str| url.query_pairs().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.into_owned());
     Some(Method::Mail(to, field("subject").filter(|s| !s.trim().is_empty()).unwrap_or_else(|| "unsubscribe".into()), field("body").unwrap_or_default()))
-}
-
-fn percent_decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match (bytes[i], bytes.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok())) {
-            (b'%', Some(byte)) => {
-                out.push(byte);
-                i += 3;
-            }
-            (byte, _) => {
-                out.push(byte);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 #[cfg(test)]

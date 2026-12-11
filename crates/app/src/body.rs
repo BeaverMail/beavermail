@@ -5,13 +5,14 @@
 //! a label's own text. Here every block is laid out each frame and the selection is kept as places in
 //! the text, whatever is on screen.
 
+use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use eframe::egui::{self, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Galley, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
+use eframe::egui::{self, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Galley, Pos2, Rect, Sense, Stroke, Ui, Vec2, pos2, vec2};
 use egui::text::{CCursor, CCursorRange, LayoutJob, TextFormat};
 
-use crate::html::{Block, Kind, Run};
+use crate::html::{Block, Kind, Picture, Run};
 use crate::theme::{self, CONTROL_H, CONTROL_RADIUS, Tokens};
 use crate::views::{self, LinkInfo};
 
@@ -21,21 +22,36 @@ const ROW_GAP: f32 = 2.0;
 const TABLE_GAP: f32 = 16.0;
 const TABLE_MIN_W: f32 = 48.0;
 
+/// The pictures of a message ready to draw, by `Content-ID`.
+pub type Pictures = HashMap<String, egui::TextureHandle>;
+
+/// The size a picture of `natural` size is drawn at: the one its HTML asks for, else its own, never
+/// wider than `room`, its proportions kept.
+fn picture_size(picture: &Picture, natural: Vec2, room: f32) -> Vec2 {
+    let wanted = match (picture.width, picture.height) {
+        (Some(w), _) => w as f32 / natural.x,
+        (None, Some(h)) => h as f32 / natural.y,
+        (None, None) => 1.0,
+    };
+    natural * wanted.min(room.max(1.0) / natural.x)
+}
+
 /// A message body as blocks. Returns the link the user clicked, already cleaned of tracking parameters.
 pub fn body(ui: &mut Ui, t: &Tokens, blocks: &[Block]) -> Option<String> {
-    show(ui, t, blocks, None).0
+    show(ui, t, blocks, &Pictures::new(), None).0
 }
 
 /// A message body with the earlier messages it carries (from block `fold` on, see
-/// [`crate::html::quoted_tail`]) folded behind "Show quoted text", which `shown` remembers. Returns the link clicked.
-pub fn reply_body(ui: &mut Ui, t: &Tokens, blocks: &[Block], fold: Option<usize>, shown: &mut bool) -> Option<String> {
+/// [`crate::html::quoted_tail`]) folded behind "Show quoted text", which `shown` remembers; `pictures` are those it shows.
+/// Returns the link clicked.
+pub fn reply_body(ui: &mut Ui, t: &Tokens, blocks: &[Block], pictures: &Pictures, fold: Option<usize>, shown: &mut bool) -> Option<String> {
     let Some(at) = fold.filter(|&at| at < blocks.len()) else {
-        return body(ui, t, blocks);
+        return show(ui, t, blocks, pictures, None).0;
     };
     // The button sits in room left inside the text, so a selection runs across it.
     let blocks = if *shown { blocks } else { &blocks[..at] };
     let room = 4.0 + CONTROL_H + if *shown { 12.0 } else { 0.0 };
-    let (clicked, gap) = show(ui, t, blocks, Some((at, room)));
+    let (clicked, gap) = show(ui, t, blocks, pictures, Some((at, room)));
     if let Some(gap) = gap {
         let (label, tip) = if *shown { ("Hide quoted text", "Fold the earlier messages away again") } else { ("Show quoted text", "The earlier messages this one carries below it") };
         let place = Rect::from_min_size(gap.min + vec2(0.0, 4.0), vec2(gap.width(), CONTROL_H));
@@ -102,6 +118,8 @@ enum Mark {
     Text(Pos2, Arc<Galley>),
     Line(Pos2, Pos2, Stroke),
     Box(Rect, Color32),
+    /// A picture, by `Content-ID`: what is laid out outlives the open message, the texture must not.
+    Picture(Rect, String),
 }
 
 /// How a block's text looks.
@@ -129,7 +147,7 @@ struct Laid {
 }
 
 impl Laid {
-    fn new(ui: &Ui, t: &Tokens, blocks: &[Block], width: f32, gap: Option<(usize, f32)>, hovered: Option<(usize, usize)>) -> Self {
+    fn new(ui: &Ui, t: &Tokens, blocks: &[Block], pictures: &Pictures, width: f32, gap: Option<(usize, f32)>, hovered: Option<(usize, usize)>) -> Self {
         let mut laid = Self { pieces: Vec::new(), marks: Vec::new(), height: 0.0, gap: None };
         let mut y = 0.0;
         for (i, block) in blocks.iter().enumerate() {
@@ -178,6 +196,17 @@ impl Laid {
                 }
                 Kind::Table { header } => {
                     y = laid.table(ui, t, &block.rows, header, y, width, hovered) + 10.0;
+                }
+                Kind::Picture => {
+                    let shown = block.picture.as_ref().and_then(|p| Some((p, pictures.get(&p.cid)?)));
+                    if let Some((picture, texture)) = shown {
+                        let size = picture_size(picture, texture.size_vec2(), width - indent);
+                        laid.marks.push(Mark::Picture(Rect::from_min_size(pos2(indent, y), size), picture.cid.clone()));
+                        y += size.y + ROW_GAP + 8.0;
+                    } else if !block.runs.is_empty() {
+                        // Not read yet, or not a picture we can draw: what the sender says it shows.
+                        y += laid.put(ui, t, &block.runs, Look::new(16.0, t.text_dim), pos2(indent, y), width - indent, hovered, String::new(), "\n") + ROW_GAP;
+                    }
                 }
                 Kind::Para | Kind::Line if block.runs.is_empty() => y += 8.0,
                 Kind::Para | Kind::Line => {
@@ -381,7 +410,7 @@ fn selecting_id() -> egui::Id {
 
 /// Draws `blocks` with room `gap.1` tall before block `gap.0`, for a control the caller puts in the
 /// returned rect. Returns the link clicked, cleaned.
-fn show(ui: &mut Ui, t: &Tokens, blocks: &[Block], gap: Option<(usize, f32)>) -> (Option<String>, Option<Rect>) {
+fn show(ui: &mut Ui, t: &Tokens, blocks: &[Block], pictures: &Pictures, gap: Option<(usize, f32)>) -> (Option<String>, Option<Rect>) {
     let id = ui.id().with(("body", blocks));
     let mut state = ui.data(|d| d.get_temp::<State>(id)).unwrap_or_default();
     if ui.data(|d| d.get_temp::<egui::Id>(selecting_id())) != Some(id) {
@@ -389,10 +418,10 @@ fn show(ui: &mut Ui, t: &Tokens, blocks: &[Block], gap: Option<(usize, f32)>) ->
     }
     let width = ui.available_width();
     // Laying out a long message takes tens of milliseconds: kept until what it depends on changes.
-    let key = egui::Id::new((width.to_bits(), gap.map(|(at, room)| (at, room.to_bits())), state.hovered, ui.visuals().dark_mode, ui.ctx().pixels_per_point().to_bits()));
+    let key = egui::Id::new((width.to_bits(), pictures.len(), gap.map(|(at, room)| (at, room.to_bits())), state.hovered, ui.visuals().dark_mode, ui.ctx().pixels_per_point().to_bits()));
     let kept = ui.data(|d| d.get_temp::<(egui::Id, Arc<Laid>)>(id.with("laid"))).filter(|(k, _)| *k == key).map(|(_, l)| l);
     let laid = kept.unwrap_or_else(|| {
-        let laid = Arc::new(Laid::new(ui, t, blocks, width, gap, state.hovered));
+        let laid = Arc::new(Laid::new(ui, t, blocks, pictures, width, gap, state.hovered));
         ui.data_mut(|d| d.insert_temp(id.with("laid"), (key, laid.clone())));
         laid
     });
@@ -511,6 +540,14 @@ fn show(ui: &mut Ui, t: &Tokens, blocks: &[Block], gap: Option<(usize, f32)>) ->
             Mark::Box(r, fill) => {
                 painter.rect_filled(r.translate(origin), CornerRadius::same(CONTROL_RADIUS), *fill);
             }
+            Mark::Picture(r, cid) => {
+                let r = r.translate(origin);
+                if let Some(texture) = pictures.get(cid).filter(|_| clip.intersects(r)) {
+                    // On white, as mail is drawn for: a dark logo without a background stays readable.
+                    painter.rect_filled(r, CornerRadius::ZERO, Color32::WHITE);
+                    painter.image(texture.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                }
+            }
         }
     }
     let range = state.range();
@@ -538,7 +575,21 @@ mod tests {
     fn laid(blocks: &[Block], width: f32, check: impl Fn(&Laid)) {
         let ctx = egui::Context::default();
         crate::theme::apply(&ctx);
-        ctx.run_ui(egui::RawInput::default(), |ui| check(&Laid::new(ui, &Tokens::light(), blocks, width, None, None))).drop_without_applying_deltas();
+        ctx.run_ui(egui::RawInput::default(), |ui| check(&Laid::new(ui, &Tokens::light(), blocks, &Pictures::new(), width, None, None))).drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn a_picture_takes_the_size_asked_for_within_the_column() {
+        let html = |attrs: &str| blocks_picture(&format!(r#"<img src="cid:a" {attrs}>"#));
+        let natural = vec2(1000.0, 500.0);
+        assert_eq!(picture_size(&html(""), natural, 2000.0), natural);
+        assert_eq!(picture_size(&html(""), natural, 600.0), vec2(600.0, 300.0));
+        assert_eq!(picture_size(&html("width=200 height=900"), natural, 600.0), vec2(200.0, 100.0), "not stretched");
+        assert_eq!(picture_size(&html("height=100"), natural, 600.0), vec2(200.0, 100.0));
+    }
+
+    fn blocks_picture(source: &str) -> Picture {
+        html::blocks(source).remove(0).picture.unwrap()
     }
 
     #[test]

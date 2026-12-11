@@ -3,8 +3,8 @@
 //! The "original HTML" display mode: the message as its sender styled it, drawn by Blitz (a Rust
 //! HTML/CSS engine, no browser, no scripts) into a picture.
 //!
-//! Nothing is fetched: the document has no network provider, so images, fonts, stylesheets and
-//! frames that point at a server are simply not loaded and nothing can track the reader.
+//! Only the pictures the message carries are loaded: images, fonts, stylesheets and frames that point
+//! at a server are not (see [`Net`]), unless the user agreed, so nothing can track the reader.
 
 use anyrender::render_to_buffer;
 use anyrender_vello_cpu::VelloCpuImageRenderer;
@@ -12,6 +12,7 @@ use blitz_dom::DocumentConfig;
 use blitz_html::HtmlDocument;
 use blitz_traits::shell::{ColorScheme, Viewport};
 use blitz_traits::net::NetProvider;
+use beavermail_core::Embedded;
 use eframe::egui::{self, ColorImage, Pos2, TextureHandle, TextureOptions, Vec2};
 
 use std::sync::Arc;
@@ -50,8 +51,10 @@ pub struct Page {
     scale: f32,
     /// Size on screen, in points.
     pub size: Vec2,
-    /// Remote content is being fetched, and how many files had arrived at the last redraw.
-    net: Option<Arc<Net>>,
+    /// Loads the message's own pictures and, when `remote`, what it links to.
+    net: Arc<Net>,
+    remote: bool,
+    /// How many files had arrived at the last redraw.
     seen: usize,
     drawn: Instant,
     /// The link last right-clicked, cleaned, for its menu.
@@ -60,40 +63,39 @@ pub struct Page {
 }
 
 impl Page {
-    /// `remote`: the user agreed to load what the message links to, except `trackers`.
-    pub fn new(ctx: &egui::Context, html: &str, width: f32, scale: f32, remote: bool, trackers: &[String]) -> Option<Self> {
+    /// `embedded`: the pictures the message carries. `remote`: the user agreed to load what it links
+    /// to, except `trackers`.
+    pub fn new(ctx: &egui::Context, html: &str, embedded: &[Embedded], width: f32, scale: f32, remote: bool, trackers: &[String]) -> Option<Self> {
         let cut = (0..=MAX_INPUT.min(html.len())).rev().find(|i| html.is_char_boundary(*i)).unwrap_or(0);
         let html = &html[..cut];
         let pixels = pixels(width, scale);
-        let net = remote.then(|| {
-            let ctx = ctx.clone();
-            Net::new(trackers, move || ctx.request_repaint())
-        });
+        let wake = ctx.clone();
+        let net = Net::new(remote, trackers, embedded, move || wake.request_repaint());
         let config = DocumentConfig {
             viewport: Some(Viewport::new(pixels, 800, scale, ColorScheme::Light)),
-            net_provider: net.clone().map(|n| n as Arc<dyn NetProvider>),
+            net_provider: Some(net.clone() as Arc<dyn NetProvider>),
             ..Default::default()
         };
         let mut doc = HtmlDocument::from_html(html, config);
         let (texture, size) = draw(ctx, &mut doc, pixels, scale);
-        Some(Self { doc, texture, width, scale, size, net, seen: 0, drawn: Instant::now(), menu_link: None, ctx: ctx.clone() })
+        Some(Self { doc, texture, width, scale, size, net, remote, seen: 0, drawn: Instant::now(), menu_link: None, ctx: ctx.clone() })
     }
 
     /// Whether this was drawn for about this width (a few points of difference are not worth a redraw)
     /// and with the same permission to load remote content.
     pub fn fits(&self, width: f32, scale: f32, remote: bool) -> bool {
-        scale == self.scale && (self.width - width).abs() < 24.0 && self.net.is_some() == remote
+        scale == self.scale && (self.width - width).abs() < 24.0 && self.remote == remote
     }
 
-    /// Draws again when files have arrived since the last time, at most a few times a second.
+    /// Draws again when files have arrived since the last time, at most a few times a second
+    /// while more are on their way.
     fn refresh(&mut self) {
-        let Some(net) = &self.net else { return };
-        let done = net.done.load(Ordering::Relaxed);
+        let done = self.net.done.load(Ordering::Relaxed);
         if done == self.seen {
             return;
         }
         let wait = Duration::from_millis(300);
-        if self.drawn.elapsed() < wait {
+        if !self.net.settled() && self.drawn.elapsed() < wait {
             self.ctx.request_repaint_after(wait);
             return;
         }
@@ -145,11 +147,28 @@ mod tests {
     fn a_page_is_drawn_without_fetching_and_its_links_are_found_at_any_scale() {
         let ctx = egui::Context::default();
         for scale in [1.0, 2.0] {
-            let page = Page::new(&ctx, HTML, 400.0, scale, false, &[]).unwrap();
+            let page = Page::new(&ctx, HTML, &[], 400.0, scale, false, &[]).unwrap();
             assert!(page.size.x > 399.0 && page.size.y > 40.0 && page.size.y < 400.0, "{:?}", page.size);
             assert_eq!(page.link_at(Vec2::new(20.0, 20.0)).map(|(_, href)| href).as_deref(), Some("https://a.example/x"), "scale {scale}");
             assert_eq!(page.link_at(Vec2::new(20.0, 90.0)), None, "scale {scale}");
         }
+    }
+
+    #[test]
+    fn the_messages_own_pictures_are_drawn_without_consent_and_a_remote_style_does_not_hold_the_page() {
+        let embedded = [crate::html::tests::embedded("shot@example.org", 300, 200)];
+        let html = r#"<html><head><link rel="stylesheet" href="https://shop.example/a.css"></head><body style="margin:0"><p>hi</p><img src="cid:shot%40example.org"></body></html>"#;
+        let ctx = egui::Context::default();
+        let mut page = Page::new(&ctx, html, &embedded, 400.0, 1.0, false, &[]).unwrap();
+        for _ in 0..100 {
+            if page.net.done.load(Ordering::Relaxed) > 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        page.refresh();
+        assert!(page.net.settled() && page.seen == 1, "only the picture was loaded");
+        assert!(page.size.y > 200.0 && page.size.y < 400.0, "{:?}", page.size);
     }
 
     #[test]
@@ -172,18 +191,18 @@ mod tests {
         let html = format!(r#"<body style="margin:0"><img src="http://{addr}/t.gif" width="1" height="1"><img src="http://{addr}/p.png" width="40" height="40"></body>"#);
         let trackers = crate::html::trackers(&html);
         let ctx = egui::Context::default();
-        let blocked = Page::new(&ctx, &html, 200.0, 1.0, false, &trackers).unwrap();
+        let blocked = Page::new(&ctx, &html, &[], 200.0, 1.0, false, &trackers).unwrap();
         std::thread::sleep(Duration::from_millis(300));
         assert!(rx.try_recv().is_err(), "nothing is requested without consent");
         drop(blocked);
 
-        let mut page = Page::new(&ctx, &html, 200.0, 1.0, true, &trackers).unwrap();
+        let mut page = Page::new(&ctx, &html, &[], 200.0, 1.0, true, &trackers).unwrap();
         let request = rx.recv_timeout(Duration::from_secs(5)).expect("the image is requested after consent");
         assert!(request.starts_with("get /p.png") && !request.contains("referer") && !request.contains("cookie"), "{request}");
         std::thread::sleep(Duration::from_millis(300));
         assert!(rx.try_recv().is_err(), "the tracking pixel is never requested, even with consent");
         for _ in 0..50 {
-            if page.net.as_ref().unwrap().done.load(Ordering::Relaxed) > 0 {
+            if page.net.done.load(Ordering::Relaxed) > 0 {
                 break;
             }
             std::thread::sleep(Duration::from_millis(50));

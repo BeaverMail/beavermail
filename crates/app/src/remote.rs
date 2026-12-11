@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! Fetching the images and styles of a message, only after the user agreed to it.
+//! What a message shown as designed loads: the pictures it carries itself, always, and the images and
+//! styles it links to, only after the user agreed to it.
 //!
-//! Loading reveals the reader's address and that the message was opened, so the rules are strict:
+//! Loading those reveals the reader's address and that the message was opened, so the rules are strict:
 //! GET only, `http(s)` only, no cookies, no referrer, no servers on the local network, a size and
 //! time limit for each file and a limit on how many files one message may pull in.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
 
+use beavermail_core::Embedded;
 use blitz_traits::net::{Bytes, NetHandler, NetProvider, Request, Url};
 use ureq::config::Config;
 use ureq::http::Uri;
@@ -27,7 +30,13 @@ const MAX_REDIRECTS: usize = 3;
 #[cfg(test)]
 pub static TEST_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
 
-type Job = (Url, Box<dyn NetHandler>);
+enum Source {
+    Remote,
+    /// A picture of the message itself, read on a worker since a photo takes long to decode.
+    Own(Bytes),
+}
+
+type Job = (Url, Source, Box<dyn NetHandler>);
 
 /// Addresses that report a message was opened, as (host or its parent domain, a piece of the path).
 /// shortcut: a short list kept by hand, beside the pixel-shaped images found in the HTML (see
@@ -47,50 +56,84 @@ pub fn tracking(url: &Url) -> bool {
     OPEN_TRACKING.iter().any(|(domain, piece)| (domain.is_empty() || host == *domain || host.ends_with(&format!(".{domain}"))) && path.contains(piece))
 }
 
-/// Downloads for one open message. Dropping it stops the workers.
+/// Loading for one open message. Dropping it stops the workers.
 pub struct Net {
     jobs: mpsc::Sender<Job>,
+    /// The user agreed to load what the message links to.
+    remote: bool,
+    /// The message's own pictures, by `Content-ID`.
+    own: HashMap<String, Bytes>,
     /// Trackers found in the message: never fetched, even with images allowed.
     blocked: std::collections::HashSet<String>,
     requested: AtomicUsize,
+    /// Files handed to the workers.
+    started: AtomicUsize,
     /// Files finished (loaded or failed); the page redraws when this changes.
     pub done: Arc<AtomicUsize>,
 }
 
 impl Net {
-    /// `wake` is called whenever a file has arrived; `blocked` are the trackers found in the message.
-    pub fn new(blocked: &[String], wake: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
+    /// `wake` is called whenever a file has arrived; `blocked` are the trackers found in the message,
+    /// `embedded` its own pictures. Without `remote` nothing else is loaded.
+    pub fn new(remote: bool, blocked: &[String], embedded: &[Embedded], wake: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
         let (jobs, queue) = mpsc::channel::<Job>();
         let queue = Arc::new(Mutex::new(queue));
         let done = Arc::new(AtomicUsize::new(0));
         let wake = Arc::new(wake);
-        for _ in 0..WORKERS {
+        let workers = if remote || !embedded.is_empty() { WORKERS } else { 0 };
+        for _ in 0..workers {
             let (queue, done, wake) = (queue.clone(), done.clone(), wake.clone());
             std::thread::spawn(move || {
                 let agent = agent();
                 loop {
                     let job = queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner).recv();
-                    let Ok((url, handler)) = job else { return };
-                    if let Some(bytes) = get(&agent, url.clone()) {
-                        handler.bytes(url.to_string(), Bytes::from(bytes));
+                    let Ok((url, source, handler)) = job else { return };
+                    let bytes = match source {
+                        Source::Remote => get(&agent, url.clone()).map(Bytes::from),
+                        Source::Own(bytes) => Some(bytes),
+                    };
+                    if let Some(bytes) = bytes {
+                        handler.bytes(url.to_string(), bytes);
                     }
                     done.fetch_add(1, Ordering::Relaxed);
                     wake();
                 }
             });
         }
-        Arc::new(Self { jobs, blocked: blocked.iter().cloned().collect(), requested: AtomicUsize::new(0), done })
+        let own = embedded.iter().map(|e| (e.cid.clone(), Bytes::copy_from_slice(&e.bytes))).collect();
+        Arc::new(Self { jobs, remote, own, blocked: blocked.iter().cloned().collect(), requested: AtomicUsize::new(0), started: AtomicUsize::new(0), done })
+    }
+
+    /// Whether everything asked for so far has arrived (or failed).
+    pub fn settled(&self) -> bool {
+        self.done.load(Ordering::Relaxed) >= self.started.load(Ordering::Relaxed)
+    }
+
+    fn start(&self, url: Url, source: Source, handler: Box<dyn NetHandler>) {
+        self.started.fetch_add(1, Ordering::Relaxed);
+        let _ = self.jobs.send((url, source, handler));
     }
 }
 
 impl NetProvider for Net {
     fn fetch(&self, _doc_id: usize, request: Request, handler: Box<dyn NetHandler>) {
-        if self.blocked.contains(request.url.as_str()) || tracking(&request.url) {
+        if let Some(cid) = beavermail_core::content_id(request.url.as_str()) {
+            if let Some(bytes) = self.own.get(&cid) {
+                self.start(request.url, Source::Own(bytes.clone()), handler);
+            }
+            return;
+        }
+        if !self.remote || self.blocked.contains(request.url.as_str()) || tracking(&request.url) {
             return;
         }
         if request.method == blitz_traits::net::Method::GET && self.requested.fetch_add(1, Ordering::Relaxed) < MAX_FILES {
-            let _ = self.jobs.send((request.url, handler));
+            self.start(request.url, Source::Remote, handler);
         }
+    }
+
+    /// Without remote content a stylesheet on a server never arrives: the page must not wait for it.
+    fn is_noop(&self) -> bool {
+        !self.remote
     }
 }
 

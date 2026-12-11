@@ -1,8 +1,9 @@
 //! Message bodies as blocks of styled runs: the "simplified HTML" and "plain text" display modes.
 //!
 //! The HTML is untrusted and is never rendered as HTML: it is walked once and reduced to text
-//! structure (headings, paragraphs, lists, quotes, links). Scripts, styles, forms' behaviour and
-//! images are dropped, so nothing is fetched and nothing can track the reader.
+//! structure (headings, paragraphs, lists, quotes, links, the pictures the message carries itself).
+//! Scripts, styles, forms' behaviour and images on a server are dropped, so nothing is fetched and
+//! nothing can track the reader.
 
 use scraper::{ElementRef, Html, Node};
 
@@ -30,6 +31,20 @@ pub enum Kind {
     Rule,
     /// A table of data, in `rows`; `header`: the first row names the columns.
     Table { header: bool },
+    /// A picture the message carries, in `picture`; its description, if any, is in `runs`.
+    Picture,
+}
+
+/// A picture of the message itself, where its text shows it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Picture {
+    /// Its `Content-ID`.
+    pub cid: String,
+    /// The size the HTML asks for, in points.
+    pub width: Option<u32>,
+    pub height: Option<u32>,
+    /// Inside a quote.
+    quoted: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -43,6 +58,7 @@ pub struct Block {
     pub runs: Vec<Run>,
     /// A table's rows of cells; empty for any other kind.
     pub rows: Vec<Vec<Vec<Run>>>,
+    pub picture: Option<Picture>,
 }
 
 #[derive(Clone, Default)]
@@ -174,7 +190,7 @@ impl Walker {
         // A paragraph inside a quote (as Markdown and most mail write them) is shown as quoted.
         let kind = if self.quoted > 0 && matches!(self.kind, Kind::Para | Kind::Line) { Kind::Quote } else { self.kind };
         if self.blocks.len() < MAX_BLOCKS {
-            self.blocks.push(Block { kind, depth: self.depth, marker, continued: std::mem::take(&mut self.continued), runs, rows: Vec::new() });
+            self.blocks.push(Block { kind, depth: self.depth, marker, continued: std::mem::take(&mut self.continued), runs, rows: Vec::new(), picture: None });
         }
     }
 
@@ -195,6 +211,22 @@ impl Walker {
         }
     }
 
+    /// A picture stands on its own between the text before it and the text after it.
+    fn picture(&mut self, picture: Picture, alt: Option<String>) {
+        let kind = self.kind;
+        if kind == Kind::Para {
+            self.kind = Kind::Line;
+        }
+        self.flush();
+        self.kind = kind;
+        // The text after it stays in the list item it is in.
+        self.continued = kind == Kind::Item;
+        let runs = alt.map(|text| Run::Text { text, bold: false, italic: true, code: false, strike: false }).into_iter().collect();
+        if self.blocks.len() < MAX_BLOCKS {
+            self.blocks.push(Block { kind: Kind::Picture, depth: self.depth, marker: None, continued: false, runs, rows: Vec::new(), picture: Some(picture) });
+        }
+    }
+
     fn element(&mut self, el: ElementRef<'_>, style: &Style) {
         let name = el.value().name();
         if matches!(name, "script" | "style" | "head" | "title" | "meta" | "link" | "noscript" | "template" | "svg" | "iframe" | "object" | "embed" | "canvas" | "audio" | "video") {
@@ -207,7 +239,7 @@ impl Walker {
         {
             self.start(Kind::Para);
             if self.blocks.len() < MAX_BLOCKS {
-                self.blocks.push(Block { kind: Kind::Table { header }, depth: self.depth, marker: None, continued: false, runs: Vec::new(), rows });
+                self.blocks.push(Block { kind: Kind::Table { header }, depth: self.depth, marker: None, continued: false, runs: Vec::new(), rows, picture: None });
             }
             return;
         }
@@ -253,6 +285,7 @@ impl Walker {
             }
             "li" => {
                 self.start(Kind::Item);
+                self.continued = false;
                 self.marker = Some(match self.lists.last_mut() {
                     Some(Some(n)) => {
                         *n += 1;
@@ -290,9 +323,12 @@ impl Walker {
                 }
             }
             "img" => {
-                // Images are never loaded. Alt text is kept, since it is often the only content.
-                if let Some(alt) = el.value().attr("alt").map(str::trim).filter(|a| !a.is_empty()) {
-                    self.text(&format!("[{alt}]"), &Style { italic: true, ..Style::default() });
+                // Images on a server are never loaded. Alt text is kept, since it is often the only content.
+                let alt = el.value().attr("alt").map(str::trim).filter(|a| !a.is_empty()).map(|alt| format!("[{alt}]"));
+                if let Some(picture) = own_picture(el, self.quoted > 0) {
+                    self.picture(picture, alt);
+                } else if let Some(alt) = alt {
+                    self.text(&alt, &Style { italic: true, ..Style::default() });
                 }
                 return;
             }
@@ -328,6 +364,20 @@ impl Walker {
     }
 }
 
+/// The picture of the message itself an `<img>` shows; `None` for one on a server, and for the
+/// pixel-sized ones layouts use for room.
+fn own_picture(img: ElementRef<'_>, quoted: bool) -> Option<Picture> {
+    let cid = beavermail_core::content_id(img.value().attr("src")?)?;
+    let style = img.value().attr("style").unwrap_or_default();
+    // A width in percent says nothing here: the picture keeps its own.
+    let side = |name: &str| {
+        let styled = style.split(';').filter_map(|d| d.split_once(':')).find(|(k, _)| k.trim().eq_ignore_ascii_case(name)).map(|(_, v)| v);
+        [styled, img.value().attr(name)].into_iter().flatten().find_map(|v| v.trim().trim_end_matches("px").trim().parse::<f32>().ok()).map(|n| n as u32)
+    };
+    let (width, height) = (side("width"), side("height"));
+    (width.is_none_or(|w| w > 2) && height.is_none_or(|h| h > 2)).then_some(Picture { cid, width, height, quoted })
+}
+
 /// A table holding data rather than laying out the message, as its rows of cells and whether the
 /// first row is a header: at least two rows of two cells or more, short cells, no table inside.
 /// Newsletters lay out with tables; those stay flowing text.
@@ -338,7 +388,8 @@ fn data_table(table: ElementRef<'_>, style: &Style) -> Option<(bool, Vec<Vec<Vec
         return None;
     }
     let elements = || table.descendants().skip(1).filter_map(ElementRef::wrap);
-    if elements().any(|e| e.value().name() == "table") {
+    // Nor one with pictures of the message: a cell holds only text.
+    if elements().any(|e| e.value().name() == "table" || (e.value().name() == "img" && own_picture(e, false).is_some())) {
         return None;
     }
     let mut header = false;
@@ -490,7 +541,7 @@ pub fn plain_blocks(text: &str) -> Vec<Block> {
             runs.push(Run::Text { text: rest.to_owned(), bold: false, italic: false, code: false, strike: false });
         }
         let kind = if line.trim().is_empty() { Kind::Para } else if quoted > 0 { Kind::Quote } else { Kind::Line };
-        blocks.push(Block { kind, depth: quoted, marker: None, continued: false, runs, rows: Vec::new() });
+        blocks.push(Block { kind, depth: quoted, marker: None, continued: false, runs, rows: Vec::new(), picture: None });
     }
     blocks
 }
@@ -501,7 +552,7 @@ pub fn plain_blocks(text: &str) -> Vec<Block> {
 /// when nothing would be left to read above it. A forward's header is kept: its text is the message.
 pub fn quoted_tail(blocks: &[Block]) -> Option<usize> {
     let text = |b: &Block| b.runs.iter().map(|r| match r { Run::Text { text, .. } | Run::Link { text, .. } => text.as_str() }).collect::<String>().trim().to_owned();
-    let empty = |b: &Block| b.kind != Kind::Rule && b.rows.is_empty() && text(b).is_empty();
+    let empty = |b: &Block| b.kind != Kind::Rule && b.rows.is_empty() && b.picture.is_none() && text(b).is_empty();
     let starts = |b: &Block, words: &[&str]| {
         let t = text(b).to_lowercase();
         words.iter().any(|w| t.starts_with(w))
@@ -511,6 +562,7 @@ pub fn quoted_tail(blocks: &[Block]) -> Option<usize> {
     for (i, b) in blocks.iter().enumerate().rev() {
         match b.kind {
             Kind::Quote => quote = Some(i),
+            Kind::Picture if b.picture.as_ref().is_some_and(|p| p.quoted) => quote = Some(i),
             _ if empty(b) => {}
             _ => break,
         }
@@ -641,8 +693,37 @@ fn strip_tracking(url: &str, extra: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
+
+    /// A grey picture of `width` by `height`, as a message carries it.
+    pub fn embedded(cid: &str, width: u32, height: u32) -> beavermail_core::Embedded {
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(width, height, image::Rgb([90, 90, 90]))).write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let file = beavermail_core::Attachment { index: 0, name: "shot.png".into(), mime: "image/png".into(), size: png.get_ref().len() as u64 };
+        beavermail_core::Embedded { cid: cid.into(), file, bytes: png.into_inner().into() }
+    }
+
+    #[test]
+    fn the_messages_own_pictures_stand_between_the_text() {
+        let b = blocks(r#"<div>Before <img src="cid:shot%40example.org" alt="shot" width="640" style="height: 360px">after</div><img src="cid:dot" width="1"><p>End</p>"#);
+        assert_eq!(b.iter().map(|b| b.kind).collect::<Vec<_>>(), [Kind::Line, Kind::Picture, Kind::Para, Kind::Para]);
+        assert_eq!(b[1].picture, Some(Picture { cid: "shot@example.org".into(), width: Some(640), height: Some(360), quoted: false }));
+        assert_eq!(texts(&b), ["Before", "[shot]", "after", "End"]);
+        // In a list, the text after it continues the item, and the next item keeps its marker.
+        let b = blocks(r#"<ul><li>one<img src="cid:a"></li><li>two<img src="cid:b">more</li></ul>"#);
+        assert_eq!(b.iter().map(|b| (b.kind, b.continued)).collect::<Vec<_>>(), [(Kind::Item, false), (Kind::Picture, false), (Kind::Item, false), (Kind::Picture, false), (Kind::Item, true)]);
+        // In a table, the cells flow so that it has room.
+        let b = blocks(r#"<table><tr><td>Lamp</td><td><img src="cid:a"></td></tr><tr><td>Desk</td><td><img src="cid:b"></td></tr></table>"#);
+        assert_eq!(b.iter().filter(|b| b.kind == Kind::Picture).count(), 2, "{b:?}");
+    }
+
+    #[test]
+    fn a_picture_in_the_quote_is_folded_with_it_and_one_in_the_answer_is_not() {
+        let b = blocks(r#"<img src="cid:a"><div>On Mon, Ada wrote:</div><blockquote>Look<img src="cid:b"></blockquote>"#);
+        assert_eq!(quoted_tail(&b), Some(1));
+        assert_eq!(quoted_tail(&blocks(r#"<div>Look:</div><blockquote>Hello</blockquote><img src="cid:a">"#)), None);
+    }
 
     #[test]
     fn the_messages_a_reply_carries_are_folded_from_their_introduction() {

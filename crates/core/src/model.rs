@@ -104,6 +104,41 @@ pub struct Attachment {
     pub size: u64,
 }
 
+/// A picture the message carries and its HTML shows in the text, through a `cid:` address (RFC 2392).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Embedded {
+    /// Its `Content-ID`, without angle brackets: what [`content_id`] reads from the address.
+    pub cid: String,
+    pub file: Attachment,
+    pub bytes: std::sync::Arc<[u8]>,
+}
+
+/// The `Content-ID` a `cid:` address names; `None` for any other address.
+pub fn content_id(url: &str) -> Option<String> {
+    let url = url.trim();
+    url.get(..4).filter(|scheme| scheme.eq_ignore_ascii_case("cid:")).map(|_| percent_decode(&url[4..]))
+}
+
+/// The text of a piece of a URL, its `%40` and the like decoded.
+pub fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match (bytes[i], bytes.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(std::str::from_utf8(h).ok()?, 16).ok())) {
+            (b'%', Some(byte)) => {
+                out.push(byte);
+                i += 3;
+            }
+            (byte, _) => {
+                out.push(byte);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// A message found by a search, with the folder it is in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Hit {
@@ -126,6 +161,8 @@ pub struct MessageBody {
     /// The `text/html` part, only when the message really has one. Untrusted: never run it.
     pub html: Option<String>,
     pub attachments: Vec<Attachment>,
+    /// The pictures `html` shows in the text; also in `attachments` when the sender marked them so.
+    pub embedded: Vec<Embedded>,
     /// The `Authentication-Results` headers (RFC 8601), topmost first. Who wrote each is untrusted until
     /// its `server` is checked against the account's own server.
     pub auth: Vec<AuthResult>,
@@ -146,6 +183,14 @@ pub struct MessageBody {
     pub encryption: Option<Encryption>,
     /// Its calendar part (`text/calendar`, an invitation, a cancellation, an answer), as iCalendar text.
     pub calendar: Option<String>,
+}
+
+impl MessageBody {
+    /// Every file the message carries: its attachments, then the pictures shown only in the text.
+    pub fn files(&self) -> impl Iterator<Item = &Attachment> {
+        let shown = self.embedded.iter().map(|e| &e.file).filter(|f| self.attachments.iter().all(|a| a.index != f.index));
+        self.attachments.iter().chain(shown)
+    }
 }
 
 /// What became of an encrypted message.
@@ -560,7 +605,8 @@ pub enum DisplayMode {
     /// The plain-text part, or a text conversion of the HTML.
     #[default]
     Plain,
-    /// A cleaned-up subset of the HTML: text structure and links, no images, styles or remote content.
+    /// A cleaned-up subset of the HTML: text structure, links and the message's own
+    /// pictures, no styles or remote content.
     Simplified,
     /// The HTML as designed, drawn by a layout engine; nothing is loaded from a server.
     Original,

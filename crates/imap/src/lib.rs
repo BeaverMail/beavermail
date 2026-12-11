@@ -10,7 +10,7 @@ use std::sync::Arc;
 use async_imap::imap_proto::{AttributeValue, MailboxDatum, Response, Status};
 use async_imap::types::{Fetch, Flag, NameAttribute};
 use async_imap::{Client, Session};
-use beavermail_core::{AuthCheck, AuthResult, Account, Attachment, Encryption, Hit, Keep, MailError, MailSource, Mailbox, MessageBody, MessageId, MessageSummary, Progress, Role, Server, SignedWith, SyncReport, Tls};
+use beavermail_core::{AuthCheck, AuthResult, Account, Attachment, Embedded, Encryption, Hit, Keep, MailError, MailSource, Mailbox, MessageBody, MessageId, MessageSummary, Progress, Role, Server, SignedWith, SyncReport, Tls};
 use beavermail_store::{Flags, Header, Location, Seen, Store};
 use beavermail_vault::{Vault, folder_path, message_path};
 use futures::TryStreamExt;
@@ -332,6 +332,7 @@ impl ImapSource {
         };
         if matches!(body.encryption, Some(Encryption::NoKey(_) | Encryption::Failed(..))) {
             body.attachments.clear(); // only the sealed data, of no use to open
+            body.embedded.clear();
         }
         Ok(body)
     }
@@ -1553,30 +1554,65 @@ fn in_library(file: &Attachment) -> bool {
     !technical.contains(&mime.as_str()) && !["ics", "asc", "sig", "p7s"].contains(&extension.as_str())
 }
 
-/// The files attached to a message: parts that are not the text, named or marked as attachments.
-/// Pictures embedded in the HTML (they have a `Content-ID` and no attachment marking) are not listed.
-fn attachments(message: &mail_parser::Message<'_>) -> Vec<Attachment> {
-    message
-        .attachments()
-        .enumerate()
-        .filter(|(_, part)| {
-            let marked = part.content_disposition().is_some_and(|d| d.ctype().eq_ignore_ascii_case("attachment"));
-            marked || (part.attachment_name().is_some() && part.content_id().is_none())
-        })
-        .map(|(index, part)| Attachment {
+/// The files of a message: those attached, and the pictures its `html` shows in the text. A picture
+/// with a `Content-ID` that the HTML does not show is attached: nothing else would tell it is there.
+fn files(message: &mail_parser::Message<'_>, html: Option<&str>) -> (Vec<Attachment>, Vec<Embedded>) {
+    let shown = html.map(shown_ids).unwrap_or_default();
+    let (mut attached, mut embedded) = (Vec::new(), Vec::new());
+    for (index, part) in message.attachments().enumerate() {
+        let marked = part.content_disposition().is_some_and(|d| d.ctype().eq_ignore_ascii_case("attachment"));
+        let picture = part.content_type().is_some_and(|c| c.ctype().eq_ignore_ascii_case("image"));
+        let cid = part.content_id().filter(|id| picture && shown.contains(*id));
+        if !(marked || picture || part.attachment_name().is_some()) {
+            continue;
+        }
+        let file = Attachment {
             index: index as u32,
-            name: part.attachment_name().map_or_else(|| format!("attachment-{}", index + 1), str::to_owned),
+            name: file_name(part, index),
             mime: part.content_type().map_or_else(|| "application/octet-stream".to_owned(), |c| format!("{}/{}", c.ctype(), c.subtype().unwrap_or("octet-stream"))),
             size: part.contents().len() as u64,
+        };
+        if let Some(cid) = cid {
+            embedded.push(Embedded { cid: cid.to_owned(), file: file.clone(), bytes: part.contents().into() });
+        }
+        if marked || cid.is_none() {
+            attached.push(file);
+        }
+    }
+    (attached, embedded)
+}
+
+/// The `Content-ID`s of the `cid:` addresses in `html`.
+fn shown_ids(html: &str) -> std::collections::HashSet<String> {
+    // Lower-casing ASCII keeps every byte where it was, so the offsets found apply to `html` too.
+    html.to_ascii_lowercase()
+        .match_indices("cid:")
+        .filter_map(|(at, _)| {
+            let url = &html[at..];
+            let end = url.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '>' | ')')).unwrap_or(url.len());
+            beavermail_core::content_id(&url[..end])
         })
         .collect()
+}
+
+/// The name of attachment number `index`: the sender's, or a made-up one, which for a picture says its
+/// format so that it opens.
+fn file_name(part: &mail_parser::MessagePart<'_>, index: usize) -> String {
+    if let Some(name) = part.attachment_name() {
+        return name.to_owned();
+    }
+    let format = part.content_type().filter(|c| c.ctype().eq_ignore_ascii_case("image")).and_then(|c| c.subtype()).map(str::to_ascii_lowercase);
+    match format.as_deref() {
+        Some(format @ ("png" | "jpeg" | "gif" | "webp" | "bmp" | "tiff")) => format!("picture-{}.{format}", index + 1),
+        _ => format!("attachment-{}", index + 1),
+    }
 }
 
 /// The name and decoded bytes of attachment number `index` of a complete message.
 fn attachment_data(raw: &[u8], index: u32) -> Result<(String, Vec<u8>), MailError> {
     let message = MessageParser::default().parse(raw).ok_or(MailError::NotFound)?;
     let part = message.attachment(index).ok_or(MailError::NotFound)?;
-    Ok((part.attachment_name().map_or_else(|| format!("attachment-{}", index + 1), str::to_owned), part.contents().to_vec()))
+    Ok((file_name(part, index as usize), part.contents().to_vec()))
 }
 
 /// The line the original message's header block gets below a reply, as Outlook writes it in plain text.
@@ -1670,8 +1706,14 @@ fn parse_body(raw: &[u8]) -> Result<MessageBody, MailError> {
     let message = MessageParser::default().parse(raw).ok_or(MailError::NotFound)?;
     // Sealed, its parts are only the encryption's version line and data: nothing to show as text.
     let sealed = message.root_part().content_type().is_some_and(|c| c.ctype().eq_ignore_ascii_case("multipart") && c.subtype().is_some_and(|s| s.eq_ignore_ascii_case("encrypted")));
+    let html = message.html_bodies().find_map(|part| match &part.body {
+        mail_parser::PartType::Html(html) => Some(html.to_string()),
+        _ => None,
+    });
+    let (attachments, embedded) = files(&message, html.as_deref());
     Ok(MessageBody {
-        attachments: attachments(&message),
+        attachments,
+        embedded,
         text: match message.text_part(0) {
             _ if sealed => String::new(),
             Some(part) if part.is_text_html() => html_text(part.text_contents().unwrap_or_default()),
@@ -1681,10 +1723,7 @@ fn parse_body(raw: &[u8]) -> Result<MessageBody, MailError> {
         cc: addresses(message.cc()),
         reply_to: addresses(message.reply_to()),
         message_id: message.message_id().unwrap_or_default().to_owned(),
-        html: message.html_bodies().find_map(|part| match &part.body {
-            mail_parser::PartType::Html(html) => Some(html.to_string()),
-            _ => None,
-        }),
+        html,
         references: ids(message.references()),
         auth: trace_headers(raw).iter().filter(|(n, _)| n == "authentication-results").map(|(_, v)| auth_result(v)).collect(),
         spam: trace_headers(raw).iter().any(|(n, v)| spam_verdict(n, v)),
@@ -2644,6 +2683,30 @@ mod tests {
         let body = parse_body(WITH_FILES.as_bytes()).unwrap();
         let names: Vec<_> = body.attachments.iter().map(|a| (a.name.as_str(), a.mime.as_str(), a.size)).collect();
         assert_eq!(names, [("plan.pdf", "application/pdf", 11), ("notes.txt", "text/plain", 8)]);
+        let [logo] = body.embedded.as_slice() else { panic!("{:?}", body.embedded) };
+        assert_eq!((logo.cid.as_str(), logo.file.name.as_str(), &logo.bytes[..4]), ("logo", "picture-1.png", &b"\x89PNG"[..]));
+        assert_eq!(body.files().map(|f| f.name.as_str()).collect::<Vec<_>>(), ["plan.pdf", "notes.txt", "picture-1.png"]);
+        assert_eq!(attachment_data(WITH_FILES.as_bytes(), logo.file.index).unwrap().1, logo.bytes.to_vec());
+    }
+
+    #[test]
+    fn a_part_with_a_content_id_is_never_lost() {
+        let read = |raw: &str| {
+            let body = parse_body(raw.as_bytes()).unwrap();
+            (body.attachments.iter().map(|a| a.name.clone()).collect::<Vec<_>>(), body.embedded.into_iter().map(|e| e.cid).collect::<Vec<_>>())
+        };
+        // The address may be percent-encoded, in capitals and without quotes.
+        let encoded = WITH_FILES.replace("\"cid:logo\"", "CID:logo%40example.org").replace("<logo>", "<logo@example.org>");
+        assert_eq!(read(&encoded).1, ["logo@example.org"]);
+        // Not shown by the HTML: attached.
+        let unused = WITH_FILES.replace("cid:logo", "cid:other");
+        assert_eq!(read(&unused), (vec!["picture-1.png".to_owned(), "plan.pdf".into(), "notes.txt".into()], vec![]));
+        // Shown, and marked as an attachment by its sender: both.
+        let both = WITH_FILES.replace("Content-Disposition: inline", "Content-Disposition: attachment; filename=logo.png");
+        assert_eq!(read(&both), (vec!["logo.png".to_owned(), "plan.pdf".into(), "notes.txt".into()], vec!["logo".to_owned()]));
+        // A document with a Content-ID, as some programs give every part.
+        let document = WITH_FILES.replace("Content-Disposition: attachment; filename=\"plan.pdf\"", "Content-ID: <plan>\r\nContent-Disposition: inline; filename=\"plan.pdf\"");
+        assert_eq!(read(&document).0, ["plan.pdf", "notes.txt"]);
     }
 
     #[test]
